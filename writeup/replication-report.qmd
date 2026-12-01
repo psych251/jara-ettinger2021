@@ -750,7 +750,7 @@ ggplot(group_fits, aes(x = Group, y = r, colour = model)) +
   theme(legend.position = "bottom")
 ```
 
-I looked at how adding a correlation threshold on the referent task would affect our hypotheses. At around 
+I looked at how adding a correlation threshold on the referent task would affect our hypotheses. At around a 0.95 threshold, the theory-of-mind model begins to noticeably fit participant data better, although the sample size is quite small.
 ```{r}
 #| label: fig-referent-threshold
 #| eval: !expr have_data

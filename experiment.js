@@ -280,7 +280,7 @@ function wirePads(root, onMove = () => {}) {
     pages: [
       `<h2>Welcome</h2>
        <p>In this study you will read a short tutorial, answer a few questions about it, and then
-       complete 14 puzzles about what a speaker meant. It takes about 20 minutes.</p>
+       complete 14 puzzles about what a speaker meant. It takes about 15 minutes.</p>
        <p>Please complete the study in one sitting, in a quiet place, on a laptop or desktop
        computer with a mouse or trackpad. Use the buttons or the arrow keys to move between pages.</p>`,
     ],
