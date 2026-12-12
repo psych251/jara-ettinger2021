@@ -51,6 +51,19 @@ library(jsonlite)
 # Phase 2 runs under its own id, so its data never mix with Phase 1's.
 experiment_id        <- "jara-ettinger2021-phase1"
 experiment_id_phase2 <- "jara-ettinger2021-phase2"
+
+# Every figure chunk (label starting "fig-") is also saved as a 300 dpi PNG in figures/, at the
+# chunk's fig-width and fig-height, for use outside the report. The report itself embeds
+# lower-resolution copies to keep the HTML small.
+dir.create("figures", showWarnings = FALSE)
+knitr::knit_hooks$set(export_png = function(before, options) {
+  if (!before && startsWith(options$label, "fig-") && !is.null(ggplot2::last_plot())) {
+    ggplot2::ggsave(file.path("figures", paste0(options$label, ".png")), ggplot2::last_plot(),
+                    width = options$fig.width, height = options$fig.height, dpi = 300, bg = "white")
+  }
+  invisible(NULL)  # anything returned here would be printed into the report
+})
+knitr::opts_chunk$set(export_png = TRUE)
 ```
 
 ```{r}
@@ -74,7 +87,8 @@ original_dz <- original$t / sqrt(original$n)
 ## Project links
 
 - **Original paper:** Jara-Ettinger, J., & Rubio-Fernandez, P. (2021). Quantitative mental state attributions in language understanding. Science advances, 7(47), eabj0970. <https://doi.org/10.1126/sciadv.abj0970>
-- **Preregistration:** [OSF registration](https://osf.io/jt7eg/) *(registered 2026-10-27, before final data collection)*
+- **Preregistration for Phase 1:** [OSF registration](https://osf.io/jt7eg/) *(registered 2026-10-27, before final Phase 1data collection)*
+- **Preregistration for Phase 2:** [OSF registration](https://osf.io/7vek2/) *(registered 2026-11-30, before final Phase 2 data collection)*
 - **Live experiment:** <https://psych251.github.io/jara-ettinger2021/> 
 - **Repository:** <https://github.com/psych251/jara-ettinger2021> (experiment code, data, and this report)
 :::
@@ -268,13 +282,30 @@ original_paired <- function(o) {
          d_z = o$t / sqrt(o$n))
 }
 
+# Pooled estimate across phases (Phase 2 analysis plan): a fixed-effect, inverse-variance
+# weighted average of the Phase 1 and Phase 2 mean differences, each phase analyzed under its
+# own preregistered exclusions. Each phase's SE is recovered from its t interval; the pooled CI
+# and test are normal (z). NULL unless both phases have a result. d_z is not defined for it.
+pooled_estimate <- function(r1, r2) {
+  if (is.null(r1) || is.null(r2)) return(NULL)
+  rs <- bind_rows(r1, r2)
+  se <- (rs$ci_high - rs$estimate) / qt(0.975, rs$df)
+  w  <- 1 / se^2
+  est <- sum(w * rs$estimate) / sum(w)
+  se_pooled <- sqrt(1 / sum(w))
+  tibble(N = sum(rs$N), estimate = est,
+         ci_low = est - qnorm(0.975) * se_pooled, ci_high = est + qnorm(0.975) * se_pooled,
+         statistic = est / se_pooled, df = NA_real_, p = 2 * pnorm(-abs(est / se_pooled)),
+         d_z = NA_real_)
+}
+
 # Side-by-side figure: each study's paired difference with its 95% CI, in the order given.
 comparison_plot <- function(...) {
   studies <- list(...)
   studies <- studies[!map_lgl(studies, is.null)]
   df <- imap_dfr(studies, ~ mutate(.x, Study = .y)) |>
     mutate(Study = factor(Study, levels = names(studies)), label = sprintf("n = %d", N))
-  cols <- setNames(c("grey55", "#1E6E76", "#B8792A")[seq_along(studies)], names(studies))
+  cols <- setNames(c("grey55", "#1E6E76", "#B8792A", "grey20")[seq_along(studies)], names(studies))
   ggplot(df, aes(x = Study, y = estimate, colour = Study)) +
     geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
     geom_pointrange(aes(ymin = ci_low, ymax = ci_high), size = 0.6) +
@@ -321,6 +352,441 @@ have_phase2 <- !is.null(phase2)
 ```
 
 ```{r}
+#| label: exploratory-functions
+#| code-summary: "Show the exploratory analysis and figure code (shared by Phase 1 and Phase 2)"
+
+model_colours <- c("ToM model" = "#1E6E76", "Deductive model" = "#B8792A")
+
+# Shared look for the large per-participant figures (difference scores and their companions),
+# so they can be placed side by side: large text, faint jittered participant dots, black mean
+# and 95% CI drawn on top, and sample names with their n on two lines.
+fig17_dot_alpha <- 0.4
+theme_fig17 <- function()
+  theme_minimal(base_size = 28) +
+  theme(axis.text = element_text(size = 24), legend.position = "bottom",
+        panel.grid.major.x = element_blank())
+wrap_n <- function(x) str_replace(x, " \\(", "\n(")
+model_labels  <- function(x) factor(x, levels = c("score_a", "score_b"),
+                                    labels = c("ToM model", "Deductive model"))
+
+# RMSE: root mean squared distance between a participant's trackpad positions and the model's
+# predictions, over the same 28 values the correlation uses (lower is a better fit). Unlike r,
+# it also penalises responses that track the model's pattern but are shifted or compressed.
+# Computed for the same participants and inference types as the correlations.
+rmse_by_type <- function(long) {
+  long |>
+    mutate(type = if_else(startsWith(variable, "cg"), "Belief", "Referent")) |>
+    left_join(model_predictions, by = c("TrialId", "variable")) |>
+    filter(!is.na(response)) |>
+    group_by(participant_id, type) |>
+    summarise(rmse_a = sqrt(mean((response - ToM)^2)),
+              rmse_b = sqrt(mean((response - Deductive)^2)),
+              .groups = "drop")
+}
+model_fits <- function(long) inner_join(fits_by_type(long), rmse_by_type(long),
+                                        by = c("participant_id", "type"))
+
+# Participants who passed the comprehension check on their first attempt (one quiz row per attempt).
+first_try_ids <- function(d) {
+  d$trials |>
+    filter(task == "quiz") |>
+    group_by(participant_id) |>
+    summarise(attempts = max(attempt), .groups = "drop") |>
+    filter(attempts == 1) |>
+    pull(participant_id)
+}
+
+# "estimate [CI], t(df), p" for a paired t test of x - y; blank below two participants.
+fmt_paired <- function(x, y) {
+  if (length(x) < 2) return("")
+  tt <- t.test(x, y, paired = TRUE)
+  sprintf("%.3f [%.3f, %.3f], t(%.0f) = %.2f, p %s",
+          tt$estimate, tt$conf.int[1], tt$conf.int[2], tt$parameter, tt$statistic,
+          if (tt$p.value < 0.001) "< .001" else sprintf("= %.3f", tt$p.value))
+}
+fmt_ci <- function(est, lo, hi) sprintf("%.2f [%.2f, %.2f]", est, lo, hi)
+
+# Per-participant fits from several studies in one data frame, labelled "Study (n = N)".
+label_studies <- function(fits_list) {
+  imap_dfr(fits_list, ~ mutate(.x, Study = .y)) |>
+    add_count(Study, type, name = "n") |>
+    mutate(Study = fct_inorder(sprintf("%s (n = %d)", Study, n)))
+}
+
+# Each participant's two belief fits joined by a line, coloured by which model fits better.
+plot_individual_fits <- function(study_fits) {
+  fits_long <- study_fits |>
+    filter(type == "Belief") |>
+    mutate(better = if_else(diff > 0, "ToM model fits better", "Deductive model fits better")) |>
+    pivot_longer(c(score_a, score_b), names_to = "model", values_to = "r") |>
+    mutate(model = model_labels(model))
+  ggplot(fits_long, aes(x = model, y = r)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+    geom_line(aes(group = participant_id, colour = better), alpha = 0.5, linewidth = 0.8) +
+    geom_point(aes(colour = better), size = 3, alpha = 0.7) +
+    stat_summary(fun.data = mean_cl_normal, colour = "black", size = 1.2, linewidth = 1.5,
+                 position = position_nudge(x = c(-0.12, 0.12))) +
+    scale_colour_manual(values = c("ToM model fits better" = "#1E6E76", "Deductive model fits better" = "#B8792A"),
+                        breaks = c("ToM model fits better", "Deductive model fits better"), name = NULL) +
+    facet_wrap(~ Study) +
+    labs(x = NULL, y = "Per-participant correlation\nacross models") +
+    theme_minimal(base_size = 28) +
+    theme(axis.text = element_text(size = 24), legend.position = "bottom") +
+    guides(colour = guide_legend(override.aes = list(size = 5, linewidth = 1.5)))
+}
+
+# After Fig. S2 of the original, which used limits of 0 to 1; the lower limit is extended to
+# show any negative correlations.
+plot_subject_scatter <- function(study_fits) {
+  lim <- c(min(0, study_fits$score_a, study_fits$score_b), 1)
+  ggplot(study_fits |> filter(type == "Belief"), aes(x = score_b, y = score_a)) +
+    geom_abline(intercept = 0, slope = 1) +
+    geom_point() +
+    facet_wrap(~Study) +
+    scale_x_continuous("Correlation with\ndeductive model", limits = lim, breaks = seq(-1, 1, 0.25)) +
+    scale_y_continuous("Correlation with\nToM model", limits = lim, breaks = seq(-1, 1, 0.25)) +
+    theme_classic(base_size = 12) +
+    theme(aspect.ratio = 1)
+}
+
+# Correlation and RMSE comparisons for a named list of samples (each a model_fits() result).
+fit_measures_table <- function(fit_samples, caption) {
+  imap_dfr(fit_samples, ~ .x |>
+             group_by(Type = type) |>
+             summarise(N = n(),
+                       `r: ToM − deductive` = fmt_paired(score_a, score_b),
+                       `RMSE ToM` = mean(rmse_a), `RMSE deductive` = mean(rmse_b),
+                       # Ordered so that, as for r, a positive difference means ToM fits better.
+                       `RMSE: deductive − ToM` = fmt_paired(rmse_b, rmse_a),
+                       `ToM better (r / RMSE)` = sprintf("%d / %d", sum(score_a > score_b), sum(rmse_a < rmse_b)),
+                       .groups = "drop") |>
+             mutate(Sample = .y, .before = 1)) |>
+    arrange(Type) |>
+    knitr::kable(digits = 3, caption = caption)
+}
+
+# Mean belief correlation with each model for each sample in a named list.
+plot_sample_means <- function(fit_samples) {
+  fit_samples |>
+    imap_dfr(~ mutate(.x, Sample = sprintf("%s\n(n = %d)", .y, n_distinct(.x$participant_id)))) |>
+    filter(type == "Belief") |>
+    mutate(Sample = fct_inorder(str_replace(Sample, "(Phase [12]): ", "\\1:\n"))) |>
+    pivot_longer(c(score_a, score_b), names_to = "model", values_to = "r") |>
+    mutate(model = model_labels(model)) |>
+    ggplot(aes(x = Sample, y = r, colour = model)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+    stat_summary(fun.data = mean_cl_normal, position = position_dodge(width = 0.4),
+                 size = 0.6, linewidth = 1) +
+    scale_colour_manual(values = model_colours, name = NULL) +
+    labs(x = NULL, y = "Mean per-participant correlation\n(belief inferences)") +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "bottom")
+}
+
+# Participants grouped by which model fits them better. The grouping guarantees each group fits
+# its own model better; what the figure shows is how big the gap is and how well each group is
+# fit overall.
+plot_group_fits <- function(fits_list, large = FALSE) {
+  group_fits <- fits_list |>
+    imap_dfr(~ mutate(.x, Study = .y)) |>
+    filter(type == "Belief") |>
+    mutate(Group = if_else(diff > 0, "ToM fits better", "Deductive fits better")) |>
+    add_count(Study, Group) |>
+    mutate(Group = sprintf("%s\n(n = %d)", Group, n),
+           Group = fct_reorder(Group, -diff)) |>
+    pivot_longer(c(score_a, score_b), names_to = "model", values_to = "r") |>
+    mutate(model = model_labels(model))
+  p <- ggplot(group_fits, aes(x = Group, y = r, colour = model)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+    geom_point(position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.5, seed = 251),
+               alpha = if (large) fig17_dot_alpha else 0.25, size = if (large) 3 else 1.5) +
+    facet_wrap(~ Study, scales = "free_x") +
+    scale_colour_manual(values = model_colours, name = NULL) +
+    labs(x = NULL, y = "Mean per-participant correlation\n(belief inferences)")
+  if (!large) {
+    return(p + stat_summary(fun.data = mean_cl_normal, position = position_dodge(width = 0.5),
+                            size = 0.6, linewidth = 1) +
+             theme_minimal(base_size = 12) + theme(legend.position = "bottom"))
+  }
+  # Means in black (outlined by model colour) on top of the dots, as in the difference figures.
+  p + stat_summary(fun.data = mean_cl_normal, position = position_dodge(width = 0.5),
+                   size = 1.2, linewidth = 1.5, colour = "black", show.legend = FALSE,
+                   aes(group = model)) +
+    theme_fig17() +
+    theme(axis.text.x = element_text(size = 20)) +
+    guides(colour = guide_legend(override.aes = list(size = 5, alpha = 1)))
+}
+
+# Mean belief correlation with each model among participants whose referent correlation with
+# the ToM model is at or above each threshold (the two models' referent predictions are nearly
+# identical, so the deductive model gives almost the same values). `fits` is a model_fits() or
+# fits_by_type() result; `cutoff` draws the dashed line.
+plot_referent_threshold <- function(fits, cutoff = 0.8) {
+  referent_r <- fits |> filter(type == "Referent") |> select(participant_id, referent_r = score_a)
+  belief_r   <- fits |> filter(type == "Belief") |> select(participant_id, score_a, score_b)
+  by_referent <- inner_join(referent_r, belief_r, by = "participant_id")
+
+  thresholds <- seq(floor(min(by_referent$referent_r) * 20) / 20, max(by_referent$referent_r), by = 0.01)
+  threshold_fits <- map_dfr(thresholds, function(th) {
+    kept <- filter(by_referent, referent_r >= th)
+    pivot_longer(kept, c(score_a, score_b), names_to = "model", values_to = "r") |>
+      group_by(model) |>
+      summarise(n = n(), mean = mean(r),
+                ci_low  = if (n() >= 5) mean(r) - qt(0.975, n() - 1) * sd(r) / sqrt(n()) else NA_real_,
+                ci_high = if (n() >= 5) mean(r) + qt(0.975, n() - 1) * sd(r) / sqrt(n()) else NA_real_,
+                .groups = "drop") |>
+      mutate(threshold = th)
+  }) |>
+    mutate(model = model_labels(model))
+
+  # Participants remaining, labelled every 0.05 so the labels don't overlap.
+  n_labels <- tibble(threshold = seq(ceiling(min(thresholds) * 20) / 20, max(thresholds), by = 0.05)) |>
+    mutate(n = map_int(threshold, ~ sum(by_referent$referent_r >= .x - 1e-9)))
+  y_min <- min(threshold_fits$ci_low, threshold_fits$mean, 0, na.rm = TRUE)
+
+  ggplot(threshold_fits, aes(x = threshold, y = mean, colour = model, fill = model)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+    geom_vline(xintercept = cutoff, linetype = "dashed") +
+    geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.15, colour = NA) +
+    geom_step(linewidth = 1) +
+    geom_label(data = n_labels, aes(x = threshold, y = y_min - 0.08, label = n),
+               inherit.aes = FALSE, size = 2.6, colour = "grey30", fill = "white",
+               label.size = 0, label.padding = unit(0.1, "lines")) +
+    scale_x_continuous(breaks = seq(-1, 1, 0.1)) +
+    scale_colour_manual(values = model_colours, name = NULL) +
+    scale_fill_manual(values = model_colours, name = NULL) +
+    labs(x = "Minimum referent correlation with ToM model",
+         y = "Mean per-participant correlation\n(belief inferences)") +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "bottom")
+}
+
+# Can participants be split post hoc into those who reason like the ToM model and those who
+# reason like the deductive model? Belief inferences only, three ways:
+#
+# 1. Per-participant classification. Bootstrap each participant's 14 trials (2,000 resamples,
+#    keeping a trial's x and y together) for a 95% CI on their r difference; "ToM" or "deductive"
+#    if the CI excludes zero, otherwise "unclear". With 14 trials and two models whose belief
+#    predictions are correlated, many participants are expected to be unclear.
+# 2. Held-out test of the split. Randomly split each participant's trials into halves (500
+#    times), pick the better-fitting model on one half, and score it on the other. If every
+#    participant really used the same strategy, choosing per participant only adds noise and
+#    should not beat assigning everyone the ToM model; if some used the deductive strategy, it
+#    should. Paired t test over participants of the held-out gain, averaged over splits.
+#    The split-half correlation of the r difference across participants is also reported
+#    (permutation p); note that it can be positive just because participants differ in how noisy
+#    they are, so it shows stable differences, not necessarily two strategies.
+# 3. Group comparison. Participants grouped by which model fits them better on all trials,
+#    with each group's mean correlation with both models.
+belief_long <- function(long) {
+  long |>
+    filter(startsWith(variable, "cg")) |>
+    left_join(model_predictions, by = c("TrialId", "variable")) |>
+    semi_join(fits_by_type(long) |> filter(type == "Belief"), by = "participant_id")
+}
+r_diff <- function(d) score_fit(d$response, d$ToM) - score_fit(d$response, d$Deductive)
+
+classify_participants <- function(b, R = 2000, seed = 251) {
+  set.seed(seed)
+  b |>
+    group_by(participant_id) |>
+    group_modify(function(d, key) {
+      rows <- split(seq_len(nrow(d)), d$TrialId)
+      boots <- replicate(R, {
+        s <- sample(names(rows), replace = TRUE)
+        suppressWarnings(r_diff(d[unlist(rows[s]), ]))
+      })
+      ci <- quantile(boots, c(0.025, 0.975), na.rm = TRUE)
+      tibble(diff = r_diff(d), ci_low = ci[1], ci_high = ci[2])
+    }) |>
+    ungroup() |>
+    mutate(class = case_when(ci_low > 0 ~ "ToM", ci_high < 0 ~ "Deductive", TRUE ~ "Unclear"))
+}
+
+split_halves <- function(b, n_splits = 500, seed = 251) {
+  set.seed(seed)
+  b <- arrange(b, participant_id, TrialId, variable)
+  ids <- split(b$TrialId, b$participant_id) |> map(unique)
+  map_dfr(seq_len(n_splits), function(s) {
+    h1 <- imap_dfr(ids, ~ tibble(participant_id = .y, TrialId = sample(.x, length(.x) %/% 2)))
+    b |>
+      mutate(half = if_else(paste(participant_id, TrialId) %in% paste(h1$participant_id, h1$TrialId),
+                            "h1", "h2")) |>
+      group_by(participant_id, half) |>
+      summarise(a = suppressWarnings(score_fit(response, ToM)),
+                d = suppressWarnings(score_fit(response, Deductive)), .groups = "drop") |>
+      pivot_wider(names_from = half, values_from = c(a, d)) |>
+      mutate(split = s)
+  })
+}
+
+# Held-out fit of each participant's own model (chosen on the other half, both directions),
+# against the ToM and deductive models for everyone; averaged over splits per participant.
+held_out <- function(halves) {
+  halves |>
+    mutate(own_h2 = if_else(a_h1 - d_h1 >= 0, a_h2, d_h2),
+           own_h1 = if_else(a_h2 - d_h2 >= 0, a_h1, d_h1)) |>
+    group_by(participant_id) |>
+    summarise(own = mean(c(own_h1, own_h2), na.rm = TRUE),
+              tom = mean(c(a_h1, a_h2), na.rm = TRUE),
+              ded = mean(c(d_h1, d_h2), na.rm = TRUE), .groups = "drop")
+}
+
+split_half_r <- function(halves, n_perm = 2000, seed = 251) {
+  per_split <- split(halves, halves$split) |>
+    map(~ list(x = .x$a_h1 - .x$d_h1, y = .x$a_h2 - .x$d_h2))
+  mean_r <- function(perm) mean(map_dbl(per_split, ~ cor(.x$x, .x$y[perm], use = "complete.obs")))
+  n <- length(per_split[[1]]$x)
+  obs <- mean_r(seq_len(n))
+  set.seed(seed)
+  null <- replicate(n_perm, mean_r(sample(n)))
+  tibble(r = obs, p = mean(null >= obs))
+}
+
+# All three analyzes for a named list of long-form response data.
+run_strategy <- function(long_list) {
+  map(long_list, function(long) {
+    b <- belief_long(long)
+    halves <- split_halves(b)
+    list(class = classify_participants(b), held = held_out(halves),
+         reliability = split_half_r(halves))
+  })
+}
+
+strategy_table <- function(strategy, caption) {
+  imap_dfr(strategy, ~ .x$class |>
+             count(class) |>
+             mutate(class = factor(class, levels = c("ToM", "Deductive", "Unclear"))) |>
+             complete(class, fill = list(n = 0)) |>
+             mutate(value = sprintf("%d (%.0f%%)", n, 100 * n / sum(n))) |>
+             select(class, value) |>
+             pivot_wider(names_from = class, values_from = value) |>
+             mutate(Study = .y, .before = 1)) |>
+    knitr::kable(caption = caption)
+}
+
+plot_strategy_split <- function(strategy) {
+  imap_dfr(strategy, ~ mutate(.x$class, Study = .y)) |>
+    mutate(class = factor(class, levels = c("ToM", "Deductive", "Unclear")),
+           Study = fct_inorder(Study),
+           participant = fct_reorder(paste(Study, participant_id), diff)) |>
+    ggplot(aes(x = diff, y = participant, colour = class)) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey60") +
+    geom_pointrange(aes(xmin = ci_low, xmax = ci_high), size = 0.2) +
+    facet_wrap(~ Study, scales = "free_y") +
+    scale_colour_manual(values = c(ToM = "#1E6E76", Deductive = "#B8792A", Unclear = "grey60"),
+                        name = NULL) +
+    labs(x = "Difference in correlation with ToM and deductive models (belief)", y = NULL) +
+    theme_minimal(base_size = 12) +
+    theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank(),
+          legend.position = "bottom")
+}
+
+# The original's other Experiment 1 analyzes (Exp1_AnalyzeResults.R) for a named list of
+# long-form response data: collapsed (item-level) correlations and their difference, and the
+# per-participant tests for both inference types.
+reproduction <- function(long_list) {
+  items_by_study <- map(long_list, item_means)
+  list(items  = items_by_study,
+       item_r  = imap_dfr(items_by_study, ~ item_corrs(.x) |> mutate(Study = .y)),
+       item_dr = imap_dfr(items_by_study, ~ item_diff(.x) |> mutate(Study = .y)),
+       subj_r  = imap_dfr(long_list, ~ fits_by_type(.x) |> mutate(Study = .y)))
+}
+
+reproduction_table <- function(rp, caption) {
+  collapsed <- rp$item_r |>
+    filter(type != "Overall") |>
+    transmute(Study, type, model, value = fmt_ci(estimate, ci_low, ci_high)) |>
+    pivot_wider(names_from = model, values_from = value) |>
+    left_join(rp$item_dr |> transmute(Study, type, `ToM − deductive` = fmt_ci(estimate, ci_low, ci_high)),
+              by = c("Study", "type")) |>
+    mutate(Level = "Collapsed (r of item means)", `Fit ToM better` = "")
+  per_participant <- rp$subj_r |>
+    group_by(Study, type) |>
+    summarise(tt = list(t.test(score_a, score_b, paired = TRUE)),
+              a = mean(score_a), b = mean(score_b), n = n(), wins = sum(diff > 0), .groups = "drop") |>
+    mutate(Level = "Per participant (mean r)",
+           `ToM model` = sprintf("%.2f", a), `Deductive model` = sprintf("%.2f", b),
+           `ToM − deductive` = map_chr(tt, ~ sprintf("%s, t(%.0f) = %.2f, p %s",
+                                                     fmt_ci(.x$estimate, .x$conf.int[1], .x$conf.int[2]),
+                                                     .x$parameter, .x$statistic,
+                                                     if (.x$p.value < 0.001) "< 0.001"
+                                                     else sprintf("= %.2g", .x$p.value))),
+           `Fit ToM better` = sprintf("%d of %d (%.0f%%)", wins, n, 100 * wins / n))
+  bind_rows(collapsed, per_participant) |>
+    mutate(Type = type) |>
+    arrange(Type, desc(Level), factor(Study, levels = names(rp$items))) |>
+    select(Type, Level, Study, `ToM model`, `Deductive model`, `ToM − deductive`, `Fit ToM better`) |>
+    knitr::kable(caption = caption)
+}
+
+overall_item_table <- function(rp) {
+  rp$item_r |>
+    filter(type == "Overall") |>
+    transmute(Study, model, r = fmt_ci(estimate, ci_low, ci_high)) |>
+    pivot_wider(names_from = model, values_from = r) |>
+    knitr::kable(caption = "Collapsed correlation with each model over all 168 item means (belief and referent pooled), bootstrapped 95% CIs.")
+}
+
+plot_item_scatter <- function(rp) {
+  imap_dfr(rp$items, ~ mutate(.x, Study = .y)) |>
+    mutate(Study = factor(Study, levels = names(rp$items))) |>
+    pivot_longer(c(ToM, Deductive), names_to = "model", values_to = "prediction") |>
+    mutate(model = factor(model, levels = c("ToM", "Deductive"),
+                          labels = c("Theory of mind model", "Deductive model"))) |>
+    ggplot(aes(x = prediction, y = human)) +
+    geom_smooth(method = "lm", formula = y ~ x, se = FALSE, colour = "black") +
+    geom_point(aes(fill = type), shape = 21, alpha = 0.75, size = 2) +
+    facet_grid(Study ~ model) +
+    scale_fill_manual(values = c(Belief = "#7190C6", Referent = "#F27979"), name = NULL) +
+    labs(x = "Model predictions", y = "Participant judgments") +
+    theme_classic(base_size = 12) +
+    theme(aspect.ratio = 1, legend.position = "bottom")
+}
+
+plot_item_corrs <- function(rp) {
+  rp$item_r |>
+    filter(type != "Overall") |>
+    mutate(type = factor(type, levels = c("Referent", "Belief")),
+           model = factor(model, levels = c("ToM model", "Deductive model")),
+           Study = factor(Study, levels = names(rp$items))) |>
+    ggplot(aes(x = type, y = estimate, fill = type)) +
+    geom_col() +
+    geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.2) +
+    facet_grid(Study ~ model) +
+    scale_fill_manual(values = c(Belief = "#7190C6", Referent = "#F27979"), guide = "none") +
+    labs(x = NULL, y = "Correlation") +
+    theme_classic(base_size = 12)
+}
+
+plot_subject_tom <- function(rp) {
+  subj_tom <- rp$subj_r |>
+    select(Study, participant_id, type, score_a) |>
+    pivot_wider(names_from = type, values_from = score_a) |>
+    filter(!is.na(Belief), !is.na(Referent)) |>
+    mutate(Study = factor(Study, levels = names(rp$items)))
+  ggplot(subj_tom, aes(x = Referent, y = Belief)) +
+    geom_point(alpha = 0.75) +
+    geom_point(data = summarise(subj_tom, Referent = mean(Referent), Belief = mean(Belief), .by = Study),
+               shape = 4, colour = "red", size = 5, stroke = 2) +
+    facet_wrap(~ Study) +
+    scale_x_continuous("Correlation with referents", limits = c(-1, 1)) +
+    scale_y_continuous("Correlation with beliefs", limits = c(-1, 1)) +
+    theme_classic(base_size = 12) +
+    theme(aspect.ratio = 1)
+}
+
+error_table <- function(errors) {
+  if (nrow(errors) > 0) {
+    errors |> select(any_of(c("at", "trial_index", "message"))) |> head(20) |>
+      knitr::kable(caption = "JavaScript errors reported from participants' browsers.")
+  } else {
+    message("No errors were reported from participants' browsers.")
+  }
+}
+```
+
+```{r}
 #| label: key-stats
 #| echo: false
 fmt_row <- function(study, r) {
@@ -331,14 +797,18 @@ fmt_row <- function(study, r) {
   tibble(Study = study, N = as.character(r$N),
          `Difference (A − B)` = sprintf("%.3f", r$estimate),
          `95% CI` = sprintf("[%.3f, %.3f]", r$ci_low, r$ci_high),
-         `t (df)` = sprintf("%.2f (%.0f)", r$statistic, r$df),
+         `t (df)` = if (is.na(r$df)) sprintf("z = %.2f", r$statistic) else sprintf("%.2f (%.0f)", r$statistic, r$df),
          p = format.pval(r$p, digits = 2, eps = 0.001),
-         `d_z` = sprintf("%.2f", r$d_z))
+         `d_z` = if (is.na(r$d_z)) "" else sprintf("%.2f", r$d_z))
 }
+key_p1 <- if (have_data) paired_test(participant_scores(phase1))
+key_p2 <- if (have_phase2) paired_test(participant_scores(phase2))
+key_pooled <- pooled_estimate(key_p1, key_p2)
 bind_rows(
   fmt_row("Original", original_paired(original)),
-  fmt_row("Phase 1: replication", if (have_data) paired_test(participant_scores(phase1))),
-  fmt_row("Phase 2: extension", if (have_phase2) paired_test(participant_scores(phase2)))
+  fmt_row("Phase 1: replication", key_p1),
+  fmt_row("Phase 2: extension", key_p2),
+  if (!is.null(key_pooled)) fmt_row("Pooled, Phase 1 + 2 (fixed effect)", key_pooled)
 ) |>
   knitr::kable(align = "lrllllr",
                caption = "Key comparison: mean per-participant difference in fit to Model A minus Model B, paired t test.")
@@ -529,7 +999,7 @@ if (!is.null(key)) {
               `Model A fits better` = sum(diff > 0)) |>
     knitr::kable(digits = 3, caption = "Per-participant correlations with each model, belief inferences.")
 } else {
-  message("Paired t test not run: it needs at least two analysed participants with a computable ",
+  message("Paired t test not run: it needs at least two analyzed participants with a computable ",
           "correlation; there are ", nrow(scores), ".")
 }
 ```
@@ -551,7 +1021,7 @@ if (!is.null(rep)) {
               p = format.pval(p, digits = 2, eps = 0.001)) |>
     knitr::kable(caption = "Effect size: mean per-participant difference in correlation with Model A (ToM) and Model B (deductive), belief inferences.")
 } else {
-  message("Replication effect size not computed yet: need at least two analysed participants.")
+  message("Replication effect size not computed yet: need at least two analyzed participants.")
 }
 ```
 
@@ -572,6 +1042,77 @@ if (!is.null(rep)) {
 }
 ```
 
+```{r}
+# The individual-fits figure with points and lines coloured by `colour_by` (a column of
+# study_fits) using `colour_scale`. Black points are means of all participants.
+plot_individual_fits_coloured <- function(study_fits, colour_by, colour_scale) {
+  fits_long <- study_fits |>
+    filter(type == "Belief") |>
+    pivot_longer(c(score_a, score_b), names_to = "model", values_to = "r") |>
+    mutate(model = model_labels(model))
+  ggplot(fits_long, aes(x = model, y = r)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+    geom_line(aes(group = participant_id, colour = .data[[colour_by]]), alpha = 0.5, linewidth = 0.8) +
+    geom_point(aes(colour = .data[[colour_by]]), size = 3, alpha = 0.8) +
+    stat_summary(fun.data = mean_cl_normal, colour = "black", size = 1.2, linewidth = 1.5,
+                 position = position_nudge(x = c(-0.12, 0.12))) +
+    colour_scale +
+    facet_wrap(~ Study) +
+    labs(x = NULL, y = "Per-participant correlation\nacross models") +
+    theme_minimal(base_size = 28) +
+    theme(axis.text = element_text(size = 24), legend.position = "bottom")
+}
+
+# Each participant's belief difference score (r with ToM minus r with deductive) as one jittered
+# dot per sample, with the mean and 95% CI of all participants drawn on top (the quantity the
+# paired t test is about). Dots are grey unless `colour_by` names a column to colour them by.
+plot_diff_points <- function(study_fits, colour_by = NULL, colour_scale = NULL) {
+  d <- study_fits |> filter(type == "Belief")
+  dots <- if (is.null(colour_by)) {
+    geom_point(size = 3, alpha = fig17_dot_alpha, colour = "grey45",
+               position = position_jitter(width = 0.12, height = 0, seed = 251))
+  } else {
+    geom_point(aes(colour = .data[[colour_by]]), size = 3, alpha = 0.55,
+               position = position_jitter(width = 0.12, height = 0, seed = 251))
+  }
+  ggplot(d, aes(x = Study, y = diff)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+    dots +
+    stat_summary(fun.data = mean_cl_normal, colour = "black", size = 1.2, linewidth = 1.5) +
+    colour_scale +
+    scale_x_discrete(labels = wrap_n) +
+    labs(x = NULL, y = "Difference in correlation\n(ToM − deductive)") +
+    theme_fig17()
+}
+
+
+# Number of trials (0 to 14) on which each participant left at least one of the three markers at
+# its starting position. Phase 1 records this directly (*_touched). The original data have no
+# such flag, so there a marker counts as unmoved if it sits exactly at the trackpad centre
+# (0.5, 0.5), our starting position; no original response does, though the original task may
+# have started markers elsewhere.
+p1_unmoved <- phase1$trials |>
+  filter(task == "trial", participant_id %in% phase1$keep$participant_id) |>
+  group_by(participant_id) |>
+  summarise(n_unmoved = sum(!(cg_touched & lref_touched & rref_touched)), .groups = "drop")
+orig_unmoved <- original_long |>
+  separate_wider_delim(variable, "_", names = c("marker", "axis")) |>
+  pivot_wider(names_from = axis, values_from = response) |>
+  group_by(participant_id, TrialId) |>
+  summarise(unmoved = any(abs(x - 0.5) < 1e-9 & abs(y - 0.5) < 1e-9), .groups = "drop") |>
+  group_by(participant_id) |>
+  summarise(n_unmoved = sum(unmoved), .groups = "drop")
+```
+
+```{r}
+#| label: fig-diff-points
+#| eval: !expr have_data && !is.null(key)
+#| fig-cap: "Each participant's difference in belief-inference correlation (ToM minus deductive), original study and Phase 1 replication. Positive values mean the ToM model fits better. Black points are means with 95% confidence intervals."
+#| fig-width: 12
+#| fig-height: 8
+plot_diff_points(label_studies(list(Original = original_fits,
+                                    `Phase 1: replication` = replication_fits(phase1))))
+```
 
 ```{r}
 #| label: fig-individual-fits
@@ -580,33 +1121,47 @@ if (!is.null(rep)) {
 #| fig-width: 12
 #| fig-height: 8
 # Same size as the saved PNG, so the text and point sizes look the same in both.
-study_fits <- bind_rows(
-  original_fits |> mutate(Study = "Original"),
-  replication_fits(phase1) |> mutate(Study = "Phase 1: replication")
-) |>
-  add_count(Study, type, name = "n") |>
-  mutate(Study = fct_inorder(sprintf("%s (n = %d)", Study, n)))
-fits_long <- study_fits |>
-  filter(type == "Belief") |>
-  mutate(better = if_else(diff > 0, "ToM model fits better", "Deductive model fits better")) |>
-  pivot_longer(c(score_a, score_b), names_to = "model", values_to = "r") |>
-  mutate(model = factor(model, levels = c("score_a", "score_b"),
-                        labels = c("ToM model", "Deductive model")))
-p_fits <- ggplot(fits_long, aes(x = model, y = r)) +
-  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
-  geom_line(aes(group = participant_id, colour = better), alpha = 0.5, linewidth = 0.8) +
-  geom_point(aes(colour = better), size = 3, alpha = 0.7) +
-  stat_summary(fun.data = mean_cl_normal, colour = "black", size = 1.2, linewidth = 1.5,
-               position = position_nudge(x = c(-0.12, 0.12))) +
-  scale_colour_manual(values = c("ToM model fits better" = "#1E6E76", "Deductive model fits better" = "#B8792A"),
-                      breaks = c("ToM model fits better", "Deductive model fits better"), name = NULL) +
-  facet_wrap(~ Study) +
-  labs(x = NULL, y = "Per-participant correlation\nacross models") +
-  theme_minimal(base_size = 28) +
-  theme(axis.text = element_text(size = 24), legend.position = "bottom") +
-  guides(colour = guide_legend(override.aes = list(size = 5, linewidth = 1.5)))
+study_fits <- label_studies(list(Original = original_fits,
+                                 `Phase 1: replication` = replication_fits(phase1)))
+p_fits <- plot_individual_fits(study_fits)
 p_fits
 ggsave("per_participant_fits.png", p_fits, width = 12, height = 8, bg = "white", dpi = 300)
+```
+
+```{r}
+#| label: flagged-fits
+#| eval: !expr have_data && !is.null(key)
+# Per-participant flags used by the coloured figures below: trials with an unmoved marker, and
+# whether the participant's referent correlation is 0.8 or below (the Phase 2 exclusion rule).
+low_referent_ids <- study_fits |>
+  filter(type == "Referent", score_a <= 0.8) |>
+  pull(participant_id)
+referent_labels <- c(flag = "Referent r 0.8 or below", other = "Referent r above 0.8")
+
+flagged_fits <- study_fits |>
+  left_join(bind_rows(orig_unmoved, p1_unmoved), by = "participant_id") |>
+  mutate(n_unmoved = coalesce(n_unmoved, 0L),
+         low_referent = factor(if_else(participant_id %in% low_referent_ids,
+                                       referent_labels[["flag"]], referent_labels[["other"]]),
+                               levels = rev(referent_labels)))
+
+unmoved_scale <- scale_colour_gradientn(
+  colours = c("grey60", "#F6B3B3", "#D7263D", "#6B0012"),
+  values = scales::rescale(c(0, 1, 7, 14)), limits = c(0, 14), breaks = c(0, 7, 14),
+  name = "Trials with a\nmarker left unmoved")
+referent_scale <- function(flag_label, other_label)
+  scale_colour_manual(values = setNames(c("grey60", "#D7263D"), c(other_label, flag_label)),
+                      name = NULL, drop = FALSE)
+```
+
+```{r}
+#| label: fig-individual-fits-unmoved
+#| eval: !expr have_data && !is.null(key)
+#| fig-cap: "Exploratory: the individual-fits figure above, coloured by the number of trials (out of 14) on which the participant left at least one marker (either referent or the blind spot) at its starting position; grey is none. Phase 1 records this directly; for the original sample a marker is counted as unmoved if it sits exactly at the trackpad centre. Black points are means of all participants with 95% confidence intervals."
+#| fig-width: 12
+#| fig-height: 8
+plot_individual_fits_coloured(flagged_fits, "n_unmoved",
+                              list(unmoved_scale, guides(colour = guide_colourbar(barwidth = unit(12, "lines")))))
 ```
 
 ```{r}
@@ -615,81 +1170,29 @@ ggsave("per_participant_fits.png", p_fits, width = 12, height = 8, bg = "white",
 #| fig-cap: "Each participant's correlation with the deductive model (x) and the ToM model (y), for belief and referent inferences, original study and Phase 1 replication (after Fig. S2 of the original). Points above the diagonal fit the ToM model better."
 #| fig-width: 7
 #| fig-height: 7
-# Fig. S2 used limits of 0 to 1; the lower limit is extended to show any negative correlations.
-lim <- c(min(0, study_fits$score_a, study_fits$score_b), 1)
-ggplot(study_fits |> filter(type == "Belief"), aes(x = score_b, y = score_a)) +
-  geom_abline(intercept = 0, slope = 1) +
-  geom_point() +
-  facet_wrap(~Study) +
-  scale_x_continuous("Correlation with\ndeductive model", limits = lim, breaks = seq(-1, 1, 0.25)) +
-  scale_y_continuous("Correlation with\nToM model", limits = lim, breaks = seq(-1, 1, 0.25)) +
-  theme_classic(base_size = 12) +
-  theme(aspect.ratio = 1)
+plot_subject_scatter(study_fits)
 ```
 
-### Exploratory analyses
+### Exploratory analyzes
 
-In exploratory analyses, I first attempted to replicate all of the statistics and plots reported in the original experiment. I also attempted to use RMSE instead of a simple paired t-test.
+In exploratory analyzes, I first attempted to replicate all of the statistics and plots reported in the original experiment. I also attempted to use RMSE instead of a simple paired t-test.
 
 ```{r}
 #| label: exploratory-fit-measures
 #| eval: !expr have_data
-# Exploratory: the same model comparison with a second fit measure, and restricted to
-# participants who passed the comprehension check on their first attempt.
-#
-# RMSE: root mean squared distance between a participant's trackpad positions and the model's
-# predictions, over the same 28 values the correlation uses (lower is a better fit). Unlike r,
-# it also penalises responses that track the model's pattern but are shifted or compressed.
-# Computed for the same participants and inference types as the correlations.
-rmse_by_type <- function(long) {
-  long |>
-    mutate(type = if_else(startsWith(variable, "cg"), "Belief", "Referent")) |>
-    left_join(model_predictions, by = c("TrialId", "variable")) |>
-    filter(!is.na(response)) |>
-    group_by(participant_id, type) |>
-    summarise(rmse_a = sqrt(mean((response - ToM)^2)),
-              rmse_b = sqrt(mean((response - Deductive)^2)),
-              .groups = "drop")
-}
-model_fits <- function(long) inner_join(fits_by_type(long), rmse_by_type(long),
-                                        by = c("participant_id", "type"))
-
-# Comprehension-check attempts, from the quiz trials (one row per attempt).
-quiz_attempts <- trials |>
-  filter(task == "quiz") |>
-  group_by(participant_id) |>
-  summarise(attempts = max(attempt), .groups = "drop")
-first_try_ids <- quiz_attempts |> filter(attempts == 1) |> pull(participant_id)
-
-# "estimate [CI], t(df), p" for a paired t test of x - y; blank below two participants.
-fmt_paired <- function(x, y) {
-  if (length(x) < 2) return("")
-  tt <- t.test(x, y, paired = TRUE)
-  sprintf("%.3f [%.3f, %.3f], t(%.0f) = %.2f, p %s",
-          tt$estimate, tt$conf.int[1], tt$conf.int[2], tt$parameter, tt$statistic,
-          if (tt$p.value < 0.001) "< .001" else sprintf("= %.3f", tt$p.value))
-}
-
+# Exploratory: the same model comparison with a second fit measure (RMSE, see
+# rmse_by_type()), and split by whether participants passed the comprehension check on their
+# first attempt.
+p1_first_try <- first_try_ids(phase1)
 p1_fits   <- model_fits(replication_long(phase1))
 orig_fits <- model_fits(original_long)
 fit_samples <- list(
   "Original"                              = orig_fits,
-  "Phase 1: all analysed"                 = p1_fits,
-  "Phase 1: passed check on first try"    = p1_fits |> filter(participant_id %in% first_try_ids),
-  "Phase 1: needed more than one try"     = p1_fits |> filter(!participant_id %in% first_try_ids)
+  "Phase 1: all analyzed"                 = p1_fits,
+  "Phase 1: passed check on first try"    = p1_fits |> filter(participant_id %in% p1_first_try),
+  "Phase 1: needed more than one try"     = p1_fits |> filter(!participant_id %in% p1_first_try)
 )
-imap_dfr(fit_samples, ~ .x |>
-           group_by(Type = type) |>
-           summarise(N = n(),
-                     `r: ToM − deductive` = fmt_paired(score_a, score_b),
-                     `RMSE ToM` = mean(rmse_a), `RMSE deductive` = mean(rmse_b),
-                     # Ordered so that, as for r, a positive difference means ToM fits better.
-                     `RMSE: deductive − ToM` = fmt_paired(rmse_b, rmse_a),
-                     `ToM better (r / RMSE)` = sprintf("%d / %d", sum(score_a > score_b), sum(rmse_a < rmse_b)),
-                     .groups = "drop") |>
-           mutate(Sample = .y, .before = 1)) |>
-  arrange(Type) |>
-  knitr::kable(digits = 3, caption = "Exploratory: per-participant model comparison by correlation (higher is better) and RMSE (lower is better), for the original, all Phase 1 participants, and Phase 1 split by comprehension-check attempts. Differences are paired, with 95% CIs; positive means the ToM model fits better.")
+fit_measures_table(fit_samples, caption = "Exploratory: per-participant model comparison by correlation (higher is better) and RMSE (lower is better), for the original, all Phase 1 participants, and Phase 1 split by comprehension-check attempts. Differences are paired, with 95% CIs; positive means the ToM model fits better.")
 ```
 
 Next, I did an ad-hoc split of the Phase 1 data to see if participants who took more than a single try on the comprehension check may have led to the null effect.
@@ -699,22 +1202,7 @@ Next, I did an ad-hoc split of the Phase 1 data to see if participants who took 
 #| fig-cap: "Exploratory: mean per-participant correlation with the ToM and deductive models, belief inferences, for the original study, all Phase 1 participants, and only those who passed the comprehension check on their first try. Error bars are 95% confidence intervals."
 #| fig-width: 9
 #| fig-height: 5
-fit_samples[c("Original", "Phase 1: all analysed", "Phase 1: passed check on first try")] |>
-  imap_dfr(~ mutate(.x, Sample = sprintf("%s\n(n = %d)", .y, n_distinct(.x$participant_id)))) |>
-  filter(type == "Belief") |>
-  mutate(Sample = fct_inorder(str_replace(Sample, "Phase 1: ", "Phase 1:\n"))) |>
-  pivot_longer(c(score_a, score_b), names_to = "model", values_to = "r") |>
-  mutate(model = factor(model, levels = c("score_a", "score_b"),
-                        labels = c("ToM model", "Deductive model"))) |>
-  ggplot(aes(x = Sample, y = r, colour = model)) +
-  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
-  stat_summary(fun.data = mean_cl_normal, position = position_dodge(width = 0.4),
-               size = 0.6, linewidth = 1) +
-  scale_colour_manual(values = c("ToM model" = "#1E6E76", "Deductive model" = "#B8792A"),
-                      name = NULL) +
-  labs(x = NULL, y = "Mean per-participant correlation\n(belief inferences)") +
-  theme_minimal(base_size = 12) +
-  theme(legend.position = "bottom")
+plot_sample_means(fit_samples[c("Original", "Phase 1: all analyzed", "Phase 1: passed check on first try")])
 ```
 
 Next, I did another ad-hoc split with both the original data and the phase 1 data to see if participants who have a higher correlation with the deductive model might have just be using the less complex deductive model to complete this task.
@@ -724,30 +1212,7 @@ Next, I did another ad-hoc split with both the original data and the phase 1 dat
 #| fig-cap: "Exploratory: mean per-participant correlation with each model, belief inferences, for participants whose correlation was higher with the ToM model and those whose correlation was higher with the deductive model (on all trials, whether or not the difference is reliable), original study and Phase 1 replication. Error bars are 95% confidence intervals; faint points are individual participants."
 #| fig-width: 9
 #| fig-height: 5
-# The grouping guarantees each group fits its own model better; what the figure shows is how
-# big the gap is and how well each group is fit overall.
-group_fits <- list(Original = orig_fits, `Phase 1: replication` = p1_fits) |>
-  imap_dfr(~ mutate(.x, Study = .y)) |>
-  filter(type == "Belief") |>
-  mutate(Group = if_else(diff > 0, "ToM fits better", "Deductive fits better")) |>
-  add_count(Study, Group) |>
-  mutate(Group = sprintf("%s\n(n = %d)", Group, n),
-         Group = fct_reorder(Group, -diff)) |>
-  pivot_longer(c(score_a, score_b), names_to = "model", values_to = "r") |>
-  mutate(model = factor(model, levels = c("score_a", "score_b"),
-                        labels = c("ToM model", "Deductive model")))
-dodge <- position_dodge(width = 0.5)
-ggplot(group_fits, aes(x = Group, y = r, colour = model)) +
-  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
-  geom_point(position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.5, seed = 251),
-             alpha = 0.25, size = 1.5) +
-  stat_summary(fun.data = mean_cl_normal, position = dodge, size = 0.6, linewidth = 1) +
-  facet_wrap(~ Study, scales = "free_x") +
-  scale_colour_manual(values = c("ToM model" = "#1E6E76", "Deductive model" = "#B8792A"),
-                      name = NULL) +
-  labs(x = NULL, y = "Mean per-participant correlation\n(belief inferences)") +
-  theme_minimal(base_size = 12) +
-  theme(legend.position = "bottom")
+plot_group_fits(list(Original = orig_fits, `Phase 1: replication` = p1_fits))
 ```
 
 I looked at how adding a correlation threshold on the referent task would affect our hypotheses. At around a 0.95 threshold, the theory-of-mind model begins to noticeably fit participant data better, although the sample size is quite small.
@@ -757,150 +1222,31 @@ I looked at how adding a correlation threshold on the referent task would affect
 #| fig-cap: "Exploratory: mean per-participant correlation of belief inferences with each model, keeping only Phase 1 participants whose referent correlation with the ToM model is at or above the threshold on the x axis. Ribbons are 95% confidence intervals (shown where at least 5 participants remain); numbers along the bottom give how many participants remain at that threshold. The dashed line marks the 0.8 cutoff planned for Phase 2."
 #| fig-width: 9
 #| fig-height: 5
-# Each participant's referent correlation with the ToM model (the two models' referent
-# predictions are nearly identical, so the deductive model gives almost the same values),
-# joined to their belief correlations with both models.
-referent_r <- p1_fits |> filter(type == "Referent") |> select(participant_id, referent_r = score_a)
-belief_r   <- p1_fits |> filter(type == "Belief") |> select(participant_id, score_a, score_b)
-by_referent <- inner_join(referent_r, belief_r, by = "participant_id")
-
-thresholds <- seq(floor(min(by_referent$referent_r) * 20) / 20, max(by_referent$referent_r), by = 0.01)
-threshold_fits <- map_dfr(thresholds, function(th) {
-  kept <- filter(by_referent, referent_r >= th)
-  pivot_longer(kept, c(score_a, score_b), names_to = "model", values_to = "r") |>
-    group_by(model) |>
-    summarise(n = n(), mean = mean(r),
-              ci_low  = if (n() >= 5) mean(r) - qt(0.975, n() - 1) * sd(r) / sqrt(n()) else NA_real_,
-              ci_high = if (n() >= 5) mean(r) + qt(0.975, n() - 1) * sd(r) / sqrt(n()) else NA_real_,
-              .groups = "drop") |>
-    mutate(threshold = th)
-}) |>
-  mutate(model = factor(model, levels = c("score_a", "score_b"),
-                        labels = c("ToM model", "Deductive model")))
-
-# Participants remaining, labelled every 0.05 so the labels don't overlap.
-n_labels <- tibble(threshold = seq(ceiling(min(thresholds) * 20) / 20, max(thresholds), by = 0.05)) |>
-  mutate(n = map_int(threshold, ~ sum(by_referent$referent_r >= .x - 1e-9)))
-y_min <- min(threshold_fits$ci_low, threshold_fits$mean, 0, na.rm = TRUE)
-
-ggplot(threshold_fits, aes(x = threshold, y = mean, colour = model, fill = model)) +
-  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
-  geom_vline(xintercept = 0.8, linetype = "dashed") +
-  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.15, colour = NA) +
-  geom_step(linewidth = 1) +
-  geom_label(data = n_labels, aes(x = threshold, y = y_min - 0.08, label = n),
-             inherit.aes = FALSE, size = 2.6, colour = "grey30", fill = "white",
-             label.size = 0, label.padding = unit(0.1, "lines")) +
-  scale_x_continuous(breaks = seq(-1, 1, 0.1)) +
-  scale_colour_manual(values = c("ToM model" = "#1E6E76", "Deductive model" = "#B8792A"), name = NULL) +
-  scale_fill_manual(values = c("ToM model" = "#1E6E76", "Deductive model" = "#B8792A"), name = NULL) +
-  labs(x = "Minimum referent correlation with ToM model",
-       y = "Mean per-participant correlation\n(belief inferences)") +
-  theme_minimal(base_size = 12) +
-  theme(legend.position = "bottom")
+plot_referent_threshold(p1_fits)
 ```
 
-I also visualized within-participant correlation with each model.
+Next, I examined the number of participants who would be excluded in the original sample and in the replication if we set a referent correlation threshold of 80%. While no clear pattern emerges across both samples, the criterion still seems reasonable since it only would exclude 5% of participants from the original sample.
+
 ```{r}
-# Exploratory: can participants be split post hoc into those who reason like the ToM model and
-# those who reason like the deductive model? Belief inferences only, three ways:
-#
-# 1. Per-participant classification. Bootstrap each participant's 14 trials (2,000 resamples,
-#    keeping a trial's x and y together) for a 95% CI on their r difference; "ToM" or "deductive"
-#    if the CI excludes zero, otherwise "unclear". With 14 trials and two models whose belief
-#    predictions are correlated, many participants are expected to be unclear.
-# 2. Held-out test of the split. Randomly split each participant's trials into halves (500
-#    times), pick the better-fitting model on one half, and score it on the other. If every
-#    participant really used the same strategy, choosing per participant only adds noise and
-#    should not beat assigning everyone the ToM model; if some used the deductive strategy, it
-#    should. Paired t test over participants of the held-out gain, averaged over splits.
-#    The split-half correlation of the r difference across participants is also reported
-#    (permutation p); note that it can be positive just because participants differ in how noisy
-#    they are, so it shows stable differences, not necessarily two strategies.
-# 3. Group comparison. Participants grouped by which model fits them better on all trials,
-#    with each group's mean correlation with both models.
-belief_long <- function(long) {
-  long |>
-    filter(startsWith(variable, "cg")) |>
-    left_join(model_predictions, by = c("TrialId", "variable")) |>
-    semi_join(fits_by_type(long) |> filter(type == "Belief"), by = "participant_id")
-}
-r_diff <- function(d) score_fit(d$response, d$ToM) - score_fit(d$response, d$Deductive)
+#| label: fig-diff-low-referent
+#| eval: !expr have_data && !is.null(key)
+#| fig-cap: "Exploratory: each participant's difference in belief-inference correlation (ToM minus deductive), original study and Phase 1, in red if their referent correlation with the ToM model is 0.8 or below (the exclusion Phase 2 added, which neither sample used). Positive values mean the ToM model fits better. Black points are means of all participants with 95% confidence intervals."
+#| fig-width: 12
+#| fig-height: 8
+plot_diff_points(flagged_fits, "low_referent",
+                 referent_scale(referent_labels[["flag"]], referent_labels[["other"]])) +
+  guides(colour = guide_legend(override.aes = list(size = 5)))
+```
 
-classify_participants <- function(b, R = 2000, seed = 251) {
-  set.seed(seed)
-  b |>
-    group_by(participant_id) |>
-    group_modify(function(d, key) {
-      rows <- split(seq_len(nrow(d)), d$TrialId)
-      boots <- replicate(R, {
-        s <- sample(names(rows), replace = TRUE)
-        suppressWarnings(r_diff(d[unlist(rows[s]), ]))
-      })
-      ci <- quantile(boots, c(0.025, 0.975), na.rm = TRUE)
-      tibble(diff = r_diff(d), ci_low = ci[1], ci_high = ci[2])
-    }) |>
-    ungroup() |>
-    mutate(class = case_when(ci_low > 0 ~ "ToM", ci_high < 0 ~ "Deductive", TRUE ~ "Unclear"))
-}
 
-split_halves <- function(b, n_splits = 500, seed = 251) {
-  set.seed(seed)
-  b <- arrange(b, participant_id, TrialId, variable)
-  ids <- split(b$TrialId, b$participant_id) |> map(unique)
-  map_dfr(seq_len(n_splits), function(s) {
-    h1 <- imap_dfr(ids, ~ tibble(participant_id = .y, TrialId = sample(.x, length(.x) %/% 2)))
-    b |>
-      mutate(half = if_else(paste(participant_id, TrialId) %in% paste(h1$participant_id, h1$TrialId),
-                            "h1", "h2")) |>
-      group_by(participant_id, half) |>
-      summarise(a = suppressWarnings(score_fit(response, ToM)),
-                d = suppressWarnings(score_fit(response, Deductive)), .groups = "drop") |>
-      pivot_wider(names_from = half, values_from = c(a, d)) |>
-      mutate(split = s)
-  })
-}
 
-# Held-out fit of each participant's own model (chosen on the other half, both directions),
-# against the ToM and deductive models for everyone; averaged over splits per participant.
-held_out <- function(halves) {
-  halves |>
-    mutate(own_h2 = if_else(a_h1 - d_h1 >= 0, a_h2, d_h2),
-           own_h1 = if_else(a_h2 - d_h2 >= 0, a_h1, d_h1)) |>
-    group_by(participant_id) |>
-    summarise(own = mean(c(own_h1, own_h2), na.rm = TRUE),
-              tom = mean(c(a_h1, a_h2), na.rm = TRUE),
-              ded = mean(c(d_h1, d_h2), na.rm = TRUE), .groups = "drop")
-}
-
-split_half_r <- function(halves, n_perm = 2000, seed = 251) {
-  per_split <- split(halves, halves$split) |>
-    map(~ list(x = .x$a_h1 - .x$d_h1, y = .x$a_h2 - .x$d_h2))
-  mean_r <- function(perm) mean(map_dbl(per_split, ~ cor(.x$x, .x$y[perm], use = "complete.obs")))
-  n <- length(per_split[[1]]$x)
-  obs <- mean_r(seq_len(n))
-  set.seed(seed)
-  null <- replicate(n_perm, mean_r(sample(n)))
-  tibble(r = obs, p = mean(null >= obs))
-}
-
-strategy <- map(list(Original = original_long, `Phase 1: replication` = replication_long(phase1)),
-                function(long) {
-                  b <- belief_long(long)
-                  halves <- split_halves(b)
-                  list(class = classify_participants(b), held = held_out(halves),
-                       reliability = split_half_r(halves))
-                })
-
-imap_dfr(strategy, ~ .x$class |>
-           count(class) |>
-           mutate(class = factor(class, levels = c("ToM", "Deductive", "Unclear"))) |>
-           complete(class, fill = list(n = 0)) |>
-           mutate(value = sprintf("%d (%.0f%%)", n, 100 * n / sum(n))) |>
-           select(class, value) |>
-           pivot_wider(names_from = class, values_from = value) |>
-           mutate(Study = .y, .before = 1)) |>
-  knitr::kable(caption = "Exploratory: participants whose per-participant bootstrapped 95% CI on the r difference (ToM − deductive, belief inferences) lies above zero (ToM), below zero (deductive), or includes zero (unclear).")
+I also visualized within-participant correlation with each model to get a better sense of the correlation distribution.
+```{r}
+#| label: phase1-strategy
+#| eval: !expr have_data
+# Exploratory: post hoc split into ToM and deductive reasoners (see run_strategy()).
+strategy <- run_strategy(list(Original = original_long, `Phase 1: replication` = replication_long(phase1)))
+strategy_table(strategy, caption = "Exploratory: participants whose per-participant bootstrapped 95% CI on the r difference (ToM − deductive, belief inferences) lies above zero (ToM), below zero (deductive), or includes zero (unclear).")
 ```
 
 ```{r}
@@ -909,66 +1255,18 @@ imap_dfr(strategy, ~ .x$class |>
 #| fig-cap: "Exploratory: each participant's difference in correlation with the ToM and deductive models (belief inferences), with a 95% CI from bootstrapping their trials, original study and Phase 1 replication. Colour shows whether the CI lies above zero, below zero, or includes it."
 #| fig-width: 9
 #| fig-height: 6
-imap_dfr(strategy, ~ mutate(.x$class, Study = .y)) |>
-  mutate(class = factor(class, levels = c("ToM", "Deductive", "Unclear")),
-         participant = fct_reorder(paste(Study, participant_id), diff)) |>
-  ggplot(aes(x = diff, y = participant, colour = class)) +
-  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey60") +
-  geom_pointrange(aes(xmin = ci_low, xmax = ci_high), size = 0.2) +
-  facet_wrap(~ Study, scales = "free_y") +
-  scale_colour_manual(values = c(ToM = "#1E6E76", Deductive = "#B8792A", Unclear = "grey60"),
-                      name = NULL) +
-  labs(x = "Difference in correlation with ToM and deductive models (belief)", y = NULL) +
-  theme_minimal(base_size = 12) +
-  theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank(),
-        legend.position = "bottom")
+plot_strategy_split(strategy)
 ```
 
-I tried to replicate all of the analyses and plots from experiment 1 of the original study.
+Next, I tried to replicate all of the analyzes and plots from experiment 1 of the original study to better understand which of the reported statistics did and did not replicate.
 ```{r}
 #| label: exp1-reproduction
 #| eval: !expr have_data
-# The original's other Experiment 1 analyses (Exp1_AnalyzeResults.R), run on the original data
-# and ours: collapsed (item-level) correlations and their difference, and the per-participant
-# tests for both inference types.
-items_by_study <- list(Original = item_means(original_long),
-                       `Phase 1: replication` = item_means(replication_long(phase1)))
-item_r  <- imap_dfr(items_by_study, ~ item_corrs(.x) |> mutate(Study = .y))
-item_dr <- imap_dfr(items_by_study, ~ item_diff(.x) |> mutate(Study = .y))
-subj_r  <- bind_rows(original_fits |> mutate(Study = "Original"),
-                     replication_fits(phase1) |> mutate(Study = "Phase 1: replication"))
-
-fmt_ci <- function(est, lo, hi) sprintf("%.2f [%.2f, %.2f]", est, lo, hi)
-collapsed <- item_r |>
-  filter(type != "Overall") |>
-  transmute(Study, type, model, value = fmt_ci(estimate, ci_low, ci_high)) |>
-  pivot_wider(names_from = model, values_from = value) |>
-  left_join(item_dr |> transmute(Study, type, `ToM − deductive` = fmt_ci(estimate, ci_low, ci_high)),
-            by = c("Study", "type")) |>
-  mutate(Level = "Collapsed (r of item means)", `Fit ToM better` = "")
-per_participant <- subj_r |>
-  group_by(Study, type) |>
-  summarise(tt = list(t.test(score_a, score_b, paired = TRUE)),
-            a = mean(score_a), b = mean(score_b), n = n(), wins = sum(diff > 0), .groups = "drop") |>
-  mutate(Level = "Per participant (mean r)",
-         `ToM model` = sprintf("%.2f", a), `Deductive model` = sprintf("%.2f", b),
-         `ToM − deductive` = map_chr(tt, ~ sprintf("%s, t(%.0f) = %.2f, p %s",
-                                                   fmt_ci(.x$estimate, .x$conf.int[1], .x$conf.int[2]),
-                                                   .x$parameter, .x$statistic,
-                                                   if (.x$p.value < 0.001) "< 0.001"
-                                                   else sprintf("= %.2g", .x$p.value))),
-         `Fit ToM better` = sprintf("%d of %d (%.0f%%)", wins, n, 100 * wins / n))
-bind_rows(collapsed, per_participant) |>
-  mutate(Type = type) |>
-  arrange(Type, desc(Level), Study) |>
-  select(Type, Level, Study, `ToM model`, `Deductive model`, `ToM − deductive`, `Fit ToM better`) |>
-  knitr::kable(caption = "Experiment 1 analyses of the original, run on the original data and on Phase 1: correlations with each model computed on item means (collapsed over participants; bootstrapped 95% CIs) and per participant (mean r; paired t test).")
-
-item_r |>
-  filter(type == "Overall") |>
-  transmute(Study, model, r = fmt_ci(estimate, ci_low, ci_high)) |>
-  pivot_wider(names_from = model, values_from = r) |>
-  knitr::kable(caption = "Collapsed correlation with each model over all 168 item means (belief and referent pooled), bootstrapped 95% CIs.")
+# The original's other Experiment 1 analyzes (Exp1_AnalyzeResults.R), run on the original data
+# and ours (see reproduction()).
+rp1 <- reproduction(list(Original = original_long, `Phase 1: replication` = replication_long(phase1)))
+reproduction_table(rp1, caption = "Experiment 1 analyzes of the original, run on the original data and on Phase 1: correlations with each model computed on item means (collapsed over participants; bootstrapped 95% CIs) and per participant (mean r; paired t test).")
+overall_item_table(rp1)
 ```
 
 ```{r}
@@ -977,18 +1275,7 @@ item_r |>
 #| fig-cap: "Average participant judgment for each trial and trackpad coordinate against each model's prediction, original study and Phase 1 replication (after Fig. 3A of the original). Lines are least-squares fits."
 #| fig-width: 8
 #| fig-height: 8
-imap_dfr(items_by_study, ~ mutate(.x, Study = .y)) |>
-  pivot_longer(c(ToM, Deductive), names_to = "model", values_to = "prediction") |>
-  mutate(model = factor(model, levels = c("ToM", "Deductive"),
-                        labels = c("Theory of mind model", "Deductive model"))) |>
-  ggplot(aes(x = prediction, y = human)) +
-  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, colour = "black") +
-  geom_point(aes(fill = type), shape = 21, alpha = 0.75, size = 2) +
-  facet_grid(Study ~ model) +
-  scale_fill_manual(values = c(Belief = "#7190C6", Referent = "#F27979"), name = NULL) +
-  labs(x = "Model predictions", y = "Participant judgments") +
-  theme_classic(base_size = 12) +
-  theme(aspect.ratio = 1, legend.position = "bottom")
+plot_item_scatter(rp1)
 ```
 
 ```{r}
@@ -997,17 +1284,7 @@ imap_dfr(items_by_study, ~ mutate(.x, Study = .y)) |>
 #| fig-cap: "Collapsed (item-level) correlation with each model by inference type, original study and Phase 1 replication (after Fig. 3B of the original). Error bars are bootstrapped 95% CIs."
 #| fig-width: 7
 #| fig-height: 6
-item_r |>
-  filter(type != "Overall") |>
-  mutate(type = factor(type, levels = c("Referent", "Belief")),
-         model = factor(model, levels = c("ToM model", "Deductive model"))) |>
-  ggplot(aes(x = type, y = estimate, fill = type)) +
-  geom_col() +
-  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.2) +
-  facet_grid(Study ~ model) +
-  scale_fill_manual(values = c(Belief = "#7190C6", Referent = "#F27979"), guide = "none") +
-  labs(x = NULL, y = "Correlation") +
-  theme_classic(base_size = 12)
+plot_item_corrs(rp1)
 ```
 
 ```{r}
@@ -1016,30 +1293,24 @@ item_r |>
 #| fig-cap: "Each participant's correlation with the ToM model for referent (x) and belief (y) inferences, original study and Phase 1 replication (after Fig. S1 of the original). The red X marks the mean."
 #| fig-width: 8
 #| fig-height: 4.5
-subj_tom <- subj_r |>
-  select(Study, participant_id, type, score_a) |>
-  pivot_wider(names_from = type, values_from = score_a) |>
-  filter(!is.na(Belief), !is.na(Referent))
-ggplot(subj_tom, aes(x = Referent, y = Belief)) +
-  geom_point(alpha = 0.75) +
-  geom_point(data = summarise(subj_tom, Referent = mean(Referent), Belief = mean(Belief), .by = Study),
-             shape = 4, colour = "red", size = 5, stroke = 2) +
-  facet_wrap(~ Study) +
-  scale_x_continuous("Correlation with referents", limits = c(-1, 1)) +
-  scale_y_continuous("Correlation with beliefs", limits = c(-1, 1)) +
-  theme_classic(base_size = 12) +
-  theme(aspect.ratio = 1)
+plot_subject_tom(rp1)
 ```
 
 ```{r}
 #| label: data-quality
 #| eval: !expr have_data
-if (nrow(errors) > 0) {
-  errors |> select(any_of(c("at", "trial_index", "message"))) |> head(20) |>
-    knitr::kable(caption = "JavaScript errors reported from participants' browsers.")
-} else {
-  message("No errors were reported from participants' browsers.")
-}
+error_table(errors)
+```
+
+Finally, I compared the number of participants who did not move the marker on their trackpad from the default position in the center. None of the original study's participants had any trials at the exact center of the trackpad while 9 of 20 of ours had at least one marker at the center. The original study, however, did not specify if markers were placed in a default position at the center of the trackpad as we do in Phase 1.
+```{r}
+#| label: fig-diff-unmoved
+#| eval: !expr have_data && !is.null(key)
+#| fig-cap: "Exploratory: each participant's difference in belief-inference correlation (ToM minus deductive), original study and Phase 1, coloured by the number of trials (out of 14) on which they left at least one marker at its starting position; grey is none (for the original sample, a marker exactly at the trackpad centre counts as unmoved). Positive values mean the ToM model fits better. Black points are means of all participants with 95% confidence intervals."
+#| fig-width: 12
+#| fig-height: 8
+plot_diff_points(flagged_fits, "n_unmoved",
+                 list(unmoved_scale, guides(colour = guide_colourbar(barwidth = unit(12, "lines")))))
 ```
 
 ## Discussion
@@ -1050,9 +1321,9 @@ In this study, I attempted to replicate Jara-Ettinger & Rubio-Fernandez (2021) t
 
 ### Commentary
 
-In exploratory analyses, I attempted to replicate additional analyses that the original authors conducted and to filter participants based on additional attention checks. Interestingly, correlation with the theory-of-mind and deductive models were lower within-participant even for referent inference, a task that does not require any reasoning about how specific participants' language is. This analysis suggests that some participants may have not fully understood the task or may be satisficing and not actually answering truthfully. However, filtering to only participants who completed the comprehension check on the first try did not increase the found effect size, suggesting that additional questions may be required to fully capture participant comprehension. An exploratory analysis splitting the participants based on which model they were better predicted by did find that 9 out of 20 participants' data was better predicted by the deductive model. 
+In exploratory analyzes, I attempted to replicate additional analyzes that the original authors conducted and to filter participants based on additional attention checks. Interestingly, correlation with the theory-of-mind and deductive models were lower within-participant even for referent inference, a task that does not require any reasoning about how specific participants' language is. This analysis suggests that some participants may have not fully understood the task or may be satisficing and not actually answering truthfully. However, filtering to only participants who completed the comprehension check on the first try did not increase the found effect size, suggesting that additional questions may be required to fully capture participant comprehension. An exploratory analysis splitting the participants based on which model they were better predicted by did find that 9 out of 20 participants' data was better predicted by the deductive model. 
 
-These analyses and this replication broadly might indicate that some people deploy theory-of-mind when reasoning about speaker beliefs while others do not, and that the difference between the number of people who choose either strategy may not be significant. The difference in platform, MTurk versus Prolific, is unlikely to have moderated these results, especially as participants had to complete the same comprehension check across platforms. The change in sample size could have plausibly moderated these results, reducing the power required to detect a smaller effect. 
+These analyzes and this replication broadly might indicate that some people deploy theory-of-mind when reasoning about speaker beliefs while others do not, and that the difference between the number of people who choose either strategy may not be significant. The difference in platform, MTurk versus Prolific, is unlikely to have moderated these results, especially as participants had to complete the same comprehension check across platforms. The change in sample size could have plausibly moderated these results, reducing the power required to detect a smaller effect. 
 
 # Phase 2: Extension
 
@@ -1062,7 +1333,7 @@ Best-practices rescue
 
 There are multiple plausible reasons why Phase 1 may have not reproduced the original result. First, my sample size may have been too small to detect the true effect. I chose my original sample size so as to detect the original reported effect size which may have been inflated with 80% power, meaning I did not have enough power to detect a true smaller effect. To address this, I will choose a sample size that can detect an effect half the size of the one originally reported with 80% power. Second, participants may have not been answering truthfully all the time. For example, some participants did not move the trackpad to change the default blind spot on every trial. To address this, I will require participants to move both trackpads (to select a referent and to select a blind spot) on every trial before proceeding. Similarly, some participants may have not fully processed the utterance on each trial as indicated by the lower reference correlation compared to the original study. I will add an exclusion criterion to exclude participants whose reference correlation is lower than 0.8. 
 
-Third, some participants may have simply adopted the less computationally intensive strategy that is captured by our deductive model. To understand if that is the case, I will add a funnel debrief at the end of the experiment where participants provide open responses about how they decided what the speakers' blind spot was and how they interpreted ambiguous naming instances. In exploratory analyses, I will measure whether participants who say they used word choice have responses that correlate more with the theory-of-mind model compared to the deductive model. Fourth, it is possible that some participants did not fully comprehend our task, especially how participants' blind spots were the same across each pair of events. To address this, I will add another question to the comprehension quiz where participants answer where the blind spot is in a second event, given the blind spot in a first event. Finally, it is possible that our key analyses, a paired t-test, is not robust enough to capture individual differences in variance. To be able to account for that variance, I plan to add an exploratory model that looks at the ELPD difference of the theory-of-mind model and the deductive model in predicting participant data.
+Third, some participants may have simply adopted the less computationally intensive strategy that is captured by our deductive model. To understand if that is the case, I will add a funnel debrief at the end of the experiment where participants provide open responses about how they decided what the speakers' blind spot was and how they interpreted ambiguous naming instances. In exploratory analyzes, I will measure whether participants who say they used word choice have responses that correlate more with the theory-of-mind model compared to the deductive model. Fourth, it is possible that some participants did not fully comprehend our task, especially how participants' blind spots were the same across each pair of events. To address this, I will add another question to the comprehension quiz where participants answer where the blind spot is in a second event, given the blind spot in a first event. Finally, it is possible that our key analyzes, a paired t-test, is not robust enough to capture individual differences in variance. To be able to account for that variance, I plan to add an exploratory model that looks at the ELPD difference of the theory-of-mind model and the deductive model in predicting participant data.
 
 ## Changes from Phase 1
 
@@ -1084,7 +1355,7 @@ I chose a sample of 67 to be able to detect an effect size of 0.35, half of the 
 
 ```{r}
 #| label: phase2-power
-phase2_n <- 67  # planned analysed participants in Phase 2 (each scored against both models)
+phase2_n <- 67  # planned analyzed participants in Phase 2 (each scored against both models)
 
 p1_scores <- if (have_data) participant_scores(phase1)
 p1_stats  <- if (have_data) paired_test(p1_scores)
@@ -1109,7 +1380,7 @@ power_at <- function(n, dz) {
 
 rows <- tibble(
   Study = c(if (!is.null(p1_stats)) "Phase 1 (actual)", "Phase 2 (planned)"),
-  `N analysed` = c(if (!is.null(p1_stats)) p1_stats$N, phase2_n),
+  `N analyzed` = c(if (!is.null(p1_stats)) p1_stats$N, phase2_n),
   `95% CI half-width` = c(if (!is.null(p1_stats)) sprintf("±%.3f", (p1_stats$ci_high - p1_stats$ci_low) / 2),
                           sprintf("±%.3f (expected)", half_width(phase2_n)))
 )
@@ -1151,50 +1422,576 @@ if (!have_phase2) {
 }
 ```
 
+### Sample
+Since a large proportion of participants returned the study and had to be excluded based on our new exclusion criterion, I first examined what the distribution of participants was in the study to make sure that there were no issues with the experiment itself.
+
 ```{r}
-#| label: phase2-results
+#| label: phase2-funnel
 #| eval: !expr have_phase2
-p2_stats <- paired_test(participant_scores(phase2))
-cat(sprintf("Phase 2: %d started, %d completed, %d analysed.\n",
-            nrow(phase2$participants), nrow(phase2$complete), nrow(phase2$keep)))
-if (!is.null(p2_stats)) {
-  p_text <- if (p2_stats$p < 0.001) "p < .001" else sprintf("p = %.3f", p2_stats$p)
-  cat(sprintf("Key comparison: difference in r = %.2f [%.2f, %.2f], t(%.0f) = %.2f, %s.\n",
-              p2_stats$estimate, p2_stats$ci_low, p2_stats$ci_high,
-              p2_stats$df, p2_stats$statistic, p_text))
+# The same data without the referent cutoff, to show each exclusion step separately.
+phase2_base <- read_phase(experiment_id_phase2)
+p2_consented <- phase2$trials |>
+  filter(task == "consent", consented %in% TRUE) |>
+  distinct(participant_id)
+p2_scored <- phase2$keep |> semi_join(participant_scores(phase2), by = "participant_id")
+p2_funnel_levels <- c("Started", "Consented", "Completed all 14 trials",
+                      "Referent correlation above 0.8", "Model fit computable")
+# A participant who declines consent is marked completed by the saver, so "Consented" is the
+# step that separates them; "Completed all 14 trials" counts only people who did the task.
+bind_rows(
+  phase2$participants |> mutate(step = "Started"),
+  phase2$participants |> semi_join(p2_consented, by = "participant_id") |> mutate(step = "Consented"),
+  phase2_base$keep |> mutate(step = "Completed all 14 trials"),
+  phase2$keep |> mutate(step = "Referent correlation above 0.8"),
+  p2_scored |> mutate(step = "Model fit computable")
+) |>
+  mutate(step = factor(step, levels = p2_funnel_levels),
+         # Turned away by the device check before a list was assigned.
+         condition = coalesce(condition, "no list (device check)")) |>
+  count(step, condition, .drop = FALSE) |>
+  pivot_wider(names_from = condition, values_from = n, values_fill = 0) |>
+  mutate(Total = rowSums(across(-step))) |>
+  rename(Step = step) |>
+  knitr::kable(caption = "Phase 2 participants at each step, by trial list. The last row is the N in the key comparison.")
+```
+
+```{r}
+#| label: fig-phase2-trials-completed
+#| eval: !expr have_phase2
+#| fig-cap: "Number of main trials (out of 14) each consented Phase 2 participant completed, coloured by whether they were analyzed or, if not, which exclusion step removed them."
+p2_n_trials <- phase2$trials |>
+  filter(task == "trial") |>
+  count(participant_id, name = "n_trials")
+p2_status_levels <- c("analyzed", "Excluded: model fit not computable",
+                      "Excluded: referent correlation 0.8 or below",
+                      "Excluded: did not finish the study")
+p2_consented |>
+  left_join(p2_n_trials, by = "participant_id") |>
+  mutate(
+    n_trials = coalesce(n_trials, 0L),
+    status = case_when(
+      participant_id %in% p2_scored$participant_id        ~ p2_status_levels[1],
+      participant_id %in% phase2$keep$participant_id      ~ p2_status_levels[2],
+      participant_id %in% phase2_base$keep$participant_id ~ p2_status_levels[3],
+      TRUE                                                ~ p2_status_levels[4]
+    ),
+    status = factor(status, levels = p2_status_levels)
+  ) |>
+  ggplot(aes(x = n_trials, fill = status)) +
+  geom_bar(width = 0.8) +
+  scale_x_continuous(breaks = 0:14, limits = c(-0.5, 14.5)) +
+  scale_fill_manual(values = setNames(c("grey20", "#E69F00", "#56B4E9", "grey70"),
+                                      p2_status_levels)) +
+  labs(x = "Main trials completed", y = "Participants", fill = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank()) +
+  guides(fill = guide_legend(nrow = 2))
+```
+
+Most participants who did not finish the study had not started it all, indicating that the experiment itself was fine. Unexpectedly, a large proportion of participants did not meet our 80% threshold exclusion criterion.
+
+```{r}
+#| label: phase2-demographics
+#| eval: !expr have_phase2
+p2_demo <- phase2$trials |>
+  filter(task == "demographics", participant_id %in% phase2$keep$participant_id) |>
+  mutate(resp = map(response, ~ fromJSON(.x))) |>
+  transmute(participant_id, age = map_dbl(resp, ~ as.numeric(.x$age %||% NA)))
+if (nrow(p2_demo) > 0) {
+  p2_demo |>
+    summarise(N = n(), `Mean age` = round(mean(age, na.rm = TRUE), 1),
+              `SD age` = round(sd(age, na.rm = TRUE), 1),
+              `Age not given` = sum(is.na(age))) |>
+    knitr::kable(caption = "Age of the analyzed Phase 2 sample.")
 }
+```
+
+### Confirmatory analysis
+
+I first examined whether our rescue worked, comparing the observed effect across the original sample, phase 1, phase 2, and pooled data across phase 1 and phase 2.
+```{r}
+#| label: phase2-confirmatory
+#| eval: !expr have_phase2
+# Belief inferences: each participant's correlation with Model A (ToM) vs Model B (deductive),
+# paired t test, on participants passing the Phase 2 exclusions.
+p2_scores <- participant_scores(phase2)
+p2_stats  <- paired_test(p2_scores)
+if (!is.null(p2_stats)) {
+  print(t.test(p2_scores$score_a, p2_scores$score_b, paired = TRUE))
+  p2_scores |>
+    summarise(N = n(), `Mean r, Model A (ToM)` = mean(score_a),
+              `Mean r, Model B (deductive)` = mean(score_b),
+              `Model A fits better` = sum(diff > 0)) |>
+    knitr::kable(digits = 3, caption = "Phase 2 per-participant correlations with each model, belief inferences.")
+} else {
+  message("Paired t test not run: it needs at least two analyzed participants; there are ",
+          nrow(p2_scores), ".")
+}
+```
+
+```{r}
+#| label: phase2-comparison
+#| eval: !expr have_phase2
+p1_stats_all <- if (have_data) paired_test(participant_scores(phase1))
+pooled <- pooled_estimate(p1_stats_all, p2_stats)
+bind_rows(
+  original_paired(original) |> mutate(Study = "Original"),
+  if (!is.null(p1_stats_all)) p1_stats_all |> mutate(Study = "Phase 1: replication"),
+  if (!is.null(p2_stats)) p2_stats |> mutate(Study = "Phase 2: extension"),
+  if (!is.null(pooled)) pooled |> mutate(Study = "Pooled, Phase 1 + 2 (fixed effect)")
+) |>
+  transmute(Study, N,
+            `Difference in r (A − B)` = sprintf("%.2f", estimate),
+            `95% CI` = sprintf("[%.2f, %.2f]", ci_low, ci_high),
+            Test = if_else(is.na(df), sprintf("z = %.2f", statistic),
+                           sprintf("t(%.0f) = %.2f", df, statistic)),
+            d_z = if_else(is.na(d_z), "", sprintf("%.2f", d_z)),
+            p = format.pval(p, digits = 2, eps = 0.001)) |>
+  knitr::kable(caption = "Effect size: mean per-participant difference in correlation with Model A (ToM) and Model B (deductive), belief inferences. The pooled row is an inverse-variance weighted average of the two phases.")
 ```
 
 ```{r}
 #| label: fig-phase2
 #| eval: !expr have_phase2
-#| fig-cap: "Mean per-participant difference in correlation with Model A (ToM) and Model B (deductive), belief inferences: original study, Phase 1 replication, and Phase 2 extension. Error bars are 95% confidence intervals."
-#| fig-width: 8
+#| fig-cap: "Mean per-participant difference in correlation with Model A (ToM) and Model B (deductive), belief inferences: original study, Phase 1 replication, Phase 2 extension, and the two phases pooled. Error bars are 95% confidence intervals."
+#| fig-width: 9
 #| fig-height: 4
 comparison_plot(Original = original_paired(original),
-                `Phase 1: replication` = if (have_data) paired_test(participant_scores(phase1)),
-                `Phase 2: extension` = p2_stats)
+                `Phase 1: replication` = p1_stats_all,
+                `Phase 2: extension` = p2_stats,
+                `Pooled, Phase 1 + 2` = pooled)
+```
+
+```{r}
+#| label: fig-phase2-diff-points
+#| eval: !expr have_phase2 && have_data
+#| fig-cap: "Each participant's difference in belief-inference correlation (ToM minus deductive): original study, Phase 1 replication and Phase 2 extension (each under its own exclusions). Positive values mean the ToM model fits better. Black points are means with 95% confidence intervals."
+#| fig-width: 14
+#| fig-height: 8
+plot_diff_points(label_studies(list(Original = original_fits,
+                                    `Phase 1: replication` = replication_fits(phase1),
+                                    `Phase 2: extension` = replication_fits(phase2))))
+```
+
+```{r}
+#| label: fig-phase2-individual-fits
+#| eval: !expr have_phase2 && !is.null(p2_stats)
+#| fig-cap: "Each participant's correlation with Model A (ToM) and Model B (deductive), belief inferences, original study, Phase 1 and Phase 2. Lines join one participant's two fits and are coloured by which model fits better; black points are means with 95% confidence intervals."
+#| fig-width: 18
+#| fig-height: 8
+p2_long <- replication_long(phase2)
+study_fits_p2 <- label_studies(compact(list(Original = original_fits,
+                                            `Phase 1` = if (have_data) replication_fits(phase1),
+                                            `Phase 2` = fits_by_type(p2_long))))
+plot_individual_fits(study_fits_p2)
+```
+
+```{r}
+#| label: fig-phase2-subject-scatter
+#| eval: !expr have_phase2 && !is.null(p2_stats)
+#| fig-cap: "Each participant's correlation with the deductive model (x) and the ToM model (y), belief inferences, original study, Phase 1 and Phase 2 (after Fig. S2 of the original). Points above the diagonal fit the ToM model better."
+#| fig-width: 9
+#| fig-height: 4
+plot_subject_scatter(study_fits_p2)
+```
+
+Participant inferences about speaker beliefs was significantly better predicted by the theory-of-mind model compared to the deductive model, although the observed effect was only half the size of the original sample.
+
+### Exploratory analyzes
+
+As I pre-registered, I used ELPD to more precisely capture the difference between the fit of the theory-of-mind model and the deductive model in exploratory analyzes. 
+```{r}
+#| label: phase2-elpd
+#| eval: !expr have_phase2 && requireNamespace("brms", quietly = TRUE)
+# Exploratory (Phase 2 analysis plan): how well each model predicts participants' belief
+# responses, compared by expected log predictive density (ELPD) under leave-one-trial-out
+# cross-validation. One Bayesian regression per model, fitted to the analyzed Phase 2
+# participants' belief responses (cg_x and cg_y, two values per trial):
+#   response ~ prediction + (1 + prediction | participant) + (1 | trial)
+# Gaussian likelihood; slope prior N(0, 1); brms defaults for everything else.
+# Leave-one-trial-out: the pointwise log-likelihoods of a participant's x and y on one trial are
+# summed, and PSIS-LOO is run on those participant-by-trial groups, so each trial of each
+# participant is held out as a unit. Fits are cached in model-fits/ and refit only when the data
+# or the model change.
+library(brms)
+dir.create("model-fits", showWarnings = FALSE)
+elpd_data <- belief_long(p2_long) |> select(participant_id, TrialId, variable, response, ToM, Deductive)
+elpd_groups <- paste(elpd_data$participant_id, elpd_data$TrialId)
+
+fit_model <- function(predictor) {
+  brm(bf(response ~ prediction + (1 + prediction | participant_id) + (1 | TrialId)),
+      data = mutate(elpd_data, prediction = .data[[predictor]]),
+      family = gaussian(), prior = prior(normal(0, 1), class = b),
+      chains = 4, iter = 2000, cores = 4, seed = 251, refresh = 0,
+      backend = "cmdstanr", file = file.path("model-fits", paste0("phase2_", predictor)),
+      file_refit = "on_change")
+}
+loo_by_trial <- function(fit) {
+  ll  <- log_lik(fit)                              # draws x observations
+  llg <- t(rowsum(t(ll), elpd_groups))             # draws x participant-trial groups
+  r_eff <- loo::relative_eff(exp(llg), chain_id = rep(seq_len(4), each = nrow(llg) / 4))
+  loo::loo(llg, r_eff = r_eff)
+}
+elpd_fits <- list(`ToM model` = fit_model("ToM"), `Deductive model` = fit_model("Deductive"))
+elpd_loo  <- map(elpd_fits, loo_by_trial)
+
+# loo_compare() puts the model names in a `model` column in recent versions of loo, and in the
+# row names in older ones.
+elpd_cmp <- as.data.frame(loo::loo_compare(elpd_loo))
+elpd_models <- if ("model" %in% names(elpd_cmp)) elpd_cmp$model else rownames(elpd_cmp)
+tibble(Model = elpd_models,
+       `ELPD (LOO-trial)` = sprintf("%.1f (SE %.1f)", elpd_cmp$elpd_loo, elpd_cmp$se_elpd_loo),
+       `Difference from best` = sprintf("%.1f (SE %.1f)", elpd_cmp$elpd_diff, elpd_cmp$se_diff),
+       `Slope on prediction` = map_chr(elpd_models, ~ {
+         f <- fixef(elpd_fits[[.x]])["prediction", ]
+         sprintf("%.2f [%.2f, %.2f]", f["Estimate"], f["Q2.5"], f["Q97.5"])
+       }),
+       `Pareto k > 0.7` = map_int(elpd_models, ~ sum(loo::pareto_k_values(elpd_loo[[.x]]) > 0.7))) |>
+  knitr::kable(caption = sprintf(
+    "Exploratory: leave-one-trial-out ELPD for each model of Phase 2 belief responses (%d participants, %d participant-trials). Higher ELPD predicts held-out trials better; the difference is relative to the better model. Pareto k above 0.7 marks held-out trials whose PSIS estimate is unreliable.",
+    n_distinct(elpd_data$participant_id), n_distinct(elpd_groups)))
+```
+
+```{r}
+#| label: fig-phase2-elpd
+#| eval: !expr have_phase2 && requireNamespace("brms", quietly = TRUE)
+#| fig-cap: "Exploratory: each Phase 2 participant's difference in leave-one-trial-out ELPD between the ToM and deductive models (summed over their 14 trials), belief inferences. Each row is one participant, sorted by that difference. Positive values mean the ToM model predicts that participant's held-out trials better."
+#| fig-width: 8
+#| fig-height: 4
+elpd_by_participant <- tibble(
+  group = colnames(t(rowsum(t(log_lik(elpd_fits[[1]])), elpd_groups))),
+  tom = elpd_loo$`ToM model`$pointwise[, "elpd_loo"],
+  ded = elpd_loo$`Deductive model`$pointwise[, "elpd_loo"]) |>
+  mutate(participant_id = str_remove(group, " [^ ]+$")) |>
+  group_by(participant_id) |>
+  summarise(diff = sum(tom - ded), .groups = "drop") |>
+  mutate(better = if_else(diff > 0, "ToM model predicts better", "Deductive model predicts better"))
+ggplot(elpd_by_participant, aes(x = diff, y = fct_reorder(participant_id, diff), colour = better)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey60") +
+  geom_point(size = 2) +
+  scale_colour_manual(values = c("ToM model predicts better" = "#1E6E76",
+                                 "Deductive model predicts better" = "#B8792A"), name = NULL) +
+  labs(x = "ELPD difference (ToM − deductive), summed over the participant's trials",
+       y = "Participants, sorted by\nELPD difference",
+       subtitle = sprintf("%d of %d participants better predicted by the ToM model",
+                          sum(elpd_by_participant$diff > 0), nrow(elpd_by_participant))) +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank(), legend.position = "bottom")
+```
+
+```{r}
+#| label: elpd-all-samples
+#| eval: !expr have_phase2 && have_data && requireNamespace("brms", quietly = TRUE)
+# Exploratory: the same leave-one-trial-out ELPD comparison run separately on the original
+# sample, Phase 1 and Phase 2 (each sample's analyzed participants, under its own exclusions),
+# with the same model, priors and settings as above. Each participant's ELPD is the sum of the
+# pointwise ELPD over their 14 held-out trials (every participant in every sample has 14), so
+# participants are comparable across samples. Fits are cached in model-fits/ as
+# <sample>_<model>.rds; Phase 2 reuses the fits above.
+elpd_participants <- function(long, sample_name) {
+  dat <- belief_long(long) |>
+    mutate(participant_id = as.character(participant_id)) |>
+    select(participant_id, TrialId, variable, response, ToM, Deductive)
+  groups <- paste(dat$participant_id, dat$TrialId)
+  pointwise <- map(c(ToM = "ToM", Deductive = "Deductive"), function(predictor) {
+    fit <- brm(bf(response ~ prediction + (1 + prediction | participant_id) + (1 | TrialId)),
+               data = mutate(dat, prediction = .data[[predictor]]),
+               family = gaussian(), prior = prior(normal(0, 1), class = b),
+               chains = 4, iter = 2000, cores = 4, seed = 251, refresh = 0,
+               backend = "cmdstanr", file = file.path("model-fits", paste0(sample_name, "_", predictor)),
+               file_refit = "on_change")
+    llg <- t(rowsum(t(log_lik(fit)), groups))
+    r_eff <- loo::relative_eff(exp(llg), chain_id = rep(seq_len(4), each = nrow(llg) / 4))
+    lo <- loo::loo(llg, r_eff = r_eff)
+    tibble(group = colnames(llg), elpd = lo$pointwise[, "elpd_loo"])
+  })
+  inner_join(pointwise$ToM, pointwise$Deductive, by = "group", suffix = c("_tom", "_ded")) |>
+    mutate(participant_id = str_remove(group, " [^ ]+$")) |>
+    group_by(participant_id) |>
+    summarise(elpd_tom = sum(elpd_tom), elpd_ded = sum(elpd_ded), .groups = "drop") |>
+    mutate(diff = elpd_tom - elpd_ded)
+}
+elpd_samples <- imap_dfr(list(Original = original_long,
+                              `Phase 1` = replication_long(phase1),
+                              `Phase 2` = p2_long),
+                         function(long, s) elpd_participants(long, c(Original = "original", `Phase 1` = "phase1", `Phase 2` = "phase2")[[s]]) |>
+                           mutate(Study = s)) |>
+  mutate(Study = fct_inorder(Study))
+
+elpd_samples |>
+  group_by(Study) |>
+  summarise(N = n(),
+            `Mean ELPD, ToM` = mean(elpd_tom), `Mean ELPD, deductive` = mean(elpd_ded),
+            `ToM − deductive` = fmt_paired(elpd_tom, elpd_ded),
+            `ToM better` = sprintf("%d of %d", sum(diff > 0), n()), .groups = "drop") |>
+  knitr::kable(digits = 1, caption = "Exploratory: per-participant leave-one-trial-out ELPD (summed over each participant's 14 trials) for each model of belief responses, fitted separately in each sample. The ToM − deductive column is the mean paired difference with its 95% CI and paired t test.")
+```
+
+```{r}
+#| label: fig-elpd-diff-samples
+#| eval: !expr have_phase2 && have_data && requireNamespace("brms", quietly = TRUE)
+#| fig-cap: "Exploratory: mean per-participant difference in leave-one-trial-out ELPD between the ToM and deductive models (belief inferences, summed over each participant's 14 trials), Each faint dot is one participant; positive values mean the ToM model predicts that participant's held-out trials better. Black points are means with 95% confidence intervals. Models were fitted separately in each sample."
+#| fig-width: 14
+#| fig-height: 8
+elpd_samples |>
+  mutate(Study = fct_recode(Study, `Phase 1: replication` = "Phase 1", `Phase 2: extension` = "Phase 2")) |>
+  add_count(Study) |>
+  mutate(Study = fct_inorder(sprintf("%s (n = %d)", Study, n))) |>
+  ggplot(aes(x = Study, y = diff)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+  geom_point(size = 3, alpha = fig17_dot_alpha, colour = "grey45",
+             position = position_jitter(width = 0.12, height = 0, seed = 251)) +
+  stat_summary(fun.data = mean_cl_normal, colour = "black", size = 1.2, linewidth = 1.5) +
+  scale_x_discrete(labels = wrap_n) +
+  labs(x = NULL, y = "ELPD difference per participant\n(ToM − deductive)") +
+  theme_fig17()
+```
+
+```{r}
+#| label: fig-elpd-values-samples
+#| eval: !expr have_phase2 && have_data && requireNamespace("brms", quietly = TRUE)
+#| fig-cap: "Exploratory: each model's leave-one-trial-out ELPD per participant (belief inferences, summed over each participant's 14 trials), with the mean and 95% confidence interval for each model. Each faint dot is one participant, and faint lines join the same participant's two values. Higher (less negative) ELPD means the model predicts that participant's held-out trials better."
+#| fig-width: 10
+#| fig-height: 5
+set.seed(251)
+elpd_values <- elpd_samples |>
+  pivot_longer(c(elpd_tom, elpd_ded), names_to = "model", values_to = "elpd") |>
+  mutate(model = factor(model, levels = c("elpd_tom", "elpd_ded"),
+                        labels = c("ToM model", "Deductive model")),
+         x = as.numeric(model) + runif(n(), -0.12, 0.12))
+ggplot(elpd_values, aes(x = x, y = elpd)) +
+  geom_line(aes(group = participant_id), alpha = 0.08) +
+  geom_point(aes(colour = model), alpha = 0.25, size = 2) +
+  stat_summary(aes(x = as.numeric(model), colour = model), fun.data = mean_cl_normal,
+               size = 0.8, linewidth = 1.2) +
+  facet_wrap(~ Study) +
+  scale_x_continuous(breaks = 1:2, labels = levels(elpd_values$model), expand = expansion(add = 0.4)) +
+  scale_colour_manual(values = model_colours, guide = "none") +
+  labs(x = NULL, y = "ELPD per participant\n(summed over 14 held-out trials)") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), panel.grid.major.x = element_blank())
+```
+Although the difference in the ELPD fit for participant belief inferences between the theory-of-mind model and the deductive model was significant in the original sample, it was not in either Phase 1 or Phase 2. The difference in fit was trending towards significance in Phase 2.
+
+Next, I examined the funnel debrief data, to see if participants who did explicitly say they looked at word choice did show higher correlation with the theory-of-mind model. 
+```{r}
+#| label: phase2-word-choice
+#| eval: !expr have_phase2
+# Exploratory (Phase 2 analysis plan): do participants who say they used the speaker's word
+# choice fit the ToM model better? Each answer to "How did you decide where the speaker's blind
+# spot was?" is coded yes/no. Hand codes (used_word_choice in ../data/coded/
+# phase2_strategy_codes.csv) are used where filled in; otherwise a keyword rule, which was
+# written after seeing the responses and is a placeholder until the hand coding is done.
+word_choice_keyword <- function(text) {
+  rx <- "\\b(word|words|wording|said|say|says|saying|describ\\w*|description\\w*|utter\\w*|adjective\\w*|mention\\w*|specif\\w*|phrase\\w*|language|nam(e|ed|ing)|told|instruct\\w*|clue\\w*|ambigu\\w*)\\b"
+  as.integer(str_detect(str_to_lower(text), rx))
+}
+codes_path <- file.path("..", "data", "coded", "phase2_strategy_codes.csv")
+hand_codes <- if (file.exists(codes_path)) {
+  read_csv(codes_path, show_col_types = FALSE) |>
+    select(participant_id, used_word_choice) |> filter(!is.na(used_word_choice))
+} else tibble(participant_id = character(), used_word_choice = integer())
+
+word_choice <- phase2$trials |>
+  filter(task == "strategy_text") |>
+  transmute(participant_id,
+            text = map_chr(response, ~ fromJSON(.x)$blind_spot_strategy %||% "")) |>
+  mutate(keyword = word_choice_keyword(text)) |>
+  left_join(hand_codes, by = "participant_id") |>
+  mutate(source = if_else(is.na(used_word_choice), "keyword rule", "hand coded"),
+         code = coalesce(as.integer(used_word_choice), keyword),
+         Group = if_else(code == 1, "Mentions word choice", "Does not mention word choice")) |>
+  inner_join(p2_scores, by = "participant_id")
+
+message(sprintf("Word-choice codes for the %d analyzed participants who answered: %d hand coded, %d by keyword rule.",
+                nrow(word_choice), sum(word_choice$source == "hand coded"), sum(word_choice$source == "keyword rule")))
+word_choice |>
+  group_by(Group) |>
+  summarise(N = n(), `Mean r, ToM` = mean(score_a), `Mean r, deductive` = mean(score_b),
+            `ToM − deductive` = fmt_paired(score_a, score_b), .groups = "drop") |>
+  knitr::kable(digits = 3, caption = "Exploratory: Phase 2 belief-inference fits by whether the participant's open response mentions the speaker's word choice.")
+
+if (all(table(word_choice$Group) >= 2) && n_distinct(word_choice$Group) == 2) {
+  t.test(diff ~ Group, data = word_choice)
+}
+```
+
+```{r}
+#| label: fig-phase2-word-choice
+#| eval: !expr have_phase2
+#| fig-cap: "Exploratory: each analyzed Phase 2 participant's difference in correlation with the ToM and deductive models (belief inferences), by whether their open response mentions the speaker's word choice. Black points are group means with 95% confidence intervals."
+#| fig-width: 12
+#| fig-height: 8
+word_choice |>
+  add_count(Group) |>
+  mutate(Group = sprintf("%s\n(n = %d)", Group, n)) |>
+  ggplot(aes(x = Group, y = diff)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+  geom_point(aes(shape = source), position = position_jitter(width = 0.12, height = 0, seed = 251),
+             alpha = fig17_dot_alpha, size = 3, colour = "grey45") +
+  stat_summary(fun.data = mean_cl_normal, colour = "black", size = 1.2, linewidth = 1.5) +
+  # Filled circles for the keyword rule (as in the other difference figures), triangles for hand
+  # codes; the legend only appears once some responses are hand coded.
+  scale_shape_manual(values = c("keyword rule" = 16, "hand coded" = 17), name = "Code from") +
+  labs(x = NULL, y = "Difference in correlation\n(ToM − deductive)") +
+  theme_fig17() +
+  guides(shape = if (n_distinct(word_choice$source) > 1)
+    guide_legend(override.aes = list(size = 5, alpha = 1)) else "none")
+```
+While there was no significant difference between participants who did and did not say they used word choice to decide what the speaker's blind spots were, participants who said they used word choice showed a significant effect overall while participants who did not say that they did did not.
+
+Similar to Phase 1, I also attempted to use RMSE instead of a simple paired t-test. I also looked at whether participants who passed the comprehension check on the first try showed a different pattern of correlations compared to participants who did not.
+```{r}
+#| label: phase2-fit-measures
+#| eval: !expr have_phase2
+p2_fits <- model_fits(p2_long)
+p2_first_try <- first_try_ids(phase2)
+p2_fit_samples <- list(
+  "Original"                           = model_fits(original_long),
+  "Phase 1: all analyzed"              = if (have_data) model_fits(replication_long(phase1)),
+  "Phase 2: all analyzed"              = p2_fits,
+  "Phase 2: passed check on first try" = p2_fits |> filter(participant_id %in% p2_first_try),
+  "Phase 2: needed more than one try"  = p2_fits |> filter(!participant_id %in% p2_first_try)
+) |> compact()
+fit_measures_table(p2_fit_samples, caption = "Exploratory: per-participant model comparison by correlation (higher is better) and RMSE (lower is better), for the original, Phase 1, all Phase 2 participants, and Phase 2 split by comprehension-check attempts. Differences are paired, with 95% CIs; positive means the ToM model fits better.")
+```
+
+```{r}
+#| label: fig-phase2-comprehension-fits
+#| eval: !expr have_phase2
+#| fig-cap: "Exploratory: mean per-participant correlation with the ToM and deductive models, belief inferences, for the original study, Phase 1, all Phase 2 participants, and Phase 2 participants split by whether they passed the comprehension check on their first try. Error bars are 95% confidence intervals."
+#| fig-width: 11
+#| fig-height: 5
+plot_sample_means(p2_fit_samples)
+```
+Belief inferences for participants who did need more than one try on the comprehension check were not predicted differently by the theory-of-mind and the deductive model.
+
+Next, similar to Phase 1, I tried splitting participants by whether their data were better predicted by the deductive or the theory-of-mind model, to test the hypothesis that certain participants are not using recursive reasoning for this task.
+```{r}
+#| label: fig-phase2-group-fits
+#| eval: !expr have_phase2
+#| fig-cap: "Exploratory: mean per-participant correlation with each model, belief inferences, for participants whose correlation was higher with the ToM model and those whose correlation was higher with the deductive model, original study, Phase 1 and Phase 2. Black points are means with 95% confidence intervals; faint points are individual participants, coloured by model."
+#| fig-width: 18
+#| fig-height: 9
+plot_group_fits(compact(list(Original = model_fits(original_long),
+                             `Phase 1: replication` = if (have_data) model_fits(replication_long(phase1)),
+                             `Phase 2: extension` = p2_fits)), large = TRUE)
+```
+Participants whose data were better predicted by the deductive model were significantly better predicted by that model compared to the theory-of-mind model.
+
+
+Next, I examined how within-participant belief correlation changed with change in referent correlation with the theory-of-mind model. 
+```{r}
+#| label: fig-phase2-referent-threshold
+#| eval: !expr have_phase2
+#| fig-cap: "Exploratory: mean per-participant correlation of belief inferences with each model, keeping only Phase 2 participants (all who completed the 14 trials, before the referent exclusion) whose referent correlation with the ToM model is at or above the threshold on the x axis. Ribbons are 95% confidence intervals (shown where at least 5 participants remain); numbers along the bottom give how many participants remain. The dashed line marks the preregistered 0.8 cutoff."
+#| fig-width: 9
+#| fig-height: 5
+plot_referent_threshold(model_fits(replication_long(phase2_base)))
+```
+
+```{r}
+#| label: exclusion-effect-data
+#| eval: !expr have_phase2
+# The Phase 2 referent exclusion (referent correlation with the ToM model above 0.8) applied to
+# every sample, including the original and Phase 1, which did not use it. Phase 2 starts from
+# everyone who completed the 14 trials, before the exclusion.
+exclusion_effect <- function(fits_list, cutoff = 0.8) {
+  imap_dfr(fits_list, function(fits, study) {
+    referent_r <- fits |> filter(type == "Referent") |> select(participant_id, referent_r = score_a)
+    fits |>
+      filter(type == "Belief") |>
+      inner_join(referent_r, by = "participant_id") |>
+      mutate(Study = study, passes = referent_r > cutoff)
+  }) |>
+    mutate(Study = fct_inorder(Study)) |>
+    # Participant numbers within each study, ordered by referent correlation, so the
+    # participants the cutoff removes sit together on the left of each panel.
+    group_by(Study) |>
+    arrange(referent_r, .by_group = TRUE) |>
+    mutate(participant_number = row_number()) |>
+    ungroup()
+}
+excl <- exclusion_effect(list(Original = model_fits(original_long),
+                              `Phase 1` = model_fits(replication_long(phase1)),
+                              `Phase 2` = model_fits(replication_long(phase2_base))))
+excl_samples <- bind_rows(excl |> mutate(sample = "All participants"),
+                          excl |> filter(passes) |> mutate(sample = "Referent r above 0.8")) |>
+  mutate(sample = fct_inorder(sample))
+```
+
+```{r}
+#| label: tbl-exclusion-effect
+#| eval: !expr have_phase2
+excl_samples |>
+  group_by(Study, Sample = sample) |>
+  summarise(N = n(),
+            `Mean r, ToM` = mean(score_a), `Mean r, deductive` = mean(score_b),
+            `ToM − deductive` = fmt_paired(score_a, score_b),
+            `ToM better` = sprintf("%d of %d", sum(diff > 0), n()),
+            .groups = "drop") |>
+  knitr::kable(digits = 3, caption = "Exploratory: belief inferences in each sample before and after applying the Phase 2 referent exclusion (referent correlation with the ToM model above 0.8). Only Phase 2 preregistered this exclusion; the original and Phase 1 rows show what it would have done there.")
+```
+
+
+
+```{r}
+#| label: fig-phase2-strategy-split
+#| eval: !expr have_phase2
+#| fig-cap: "Exploratory: each participant's difference in correlation with the ToM and deductive models (belief inferences), with a 95% CI from bootstrapping their trials, original study, Phase 1 and Phase 2. Colour shows whether the CI lies above zero, below zero, or includes it."
+#| fig-width: 11
+#| fig-height: 6
+strategy_p2 <- run_strategy(compact(list(Original = original_long,
+                                         `Phase 1: replication` = if (have_data) replication_long(phase1),
+                                         `Phase 2: extension` = p2_long)))
+plot_strategy_split(strategy_p2)
+```
+
+Next, I tried to replicate all of the analyses and plots from the original sample, comparing the data directly to the original sample and to Phase 1.
+```{r}
+#| label: phase2-reproduction
+#| eval: !expr have_phase2
+rp2 <- reproduction(compact(list(Original = original_long,
+                                 `Phase 1` = if (have_data) replication_long(phase1),
+                                 `Phase 2` = p2_long)))
+reproduction_table(rp2, caption = "Experiment 1 analyzes of the original, run on the original data, Phase 1 and Phase 2: correlations with each model computed on item means (collapsed over participants; bootstrapped 95% CIs) and per participant (mean r; paired t test).")
+overall_item_table(rp2)
+```
+
+```{r}
+#| label: fig-phase2-item-scatter
+#| eval: !expr have_phase2
+#| fig-cap: "Average participant judgment for each trial and trackpad coordinate against each model's prediction, original study, Phase 1 and Phase 2 (after Fig. 3A of the original). Lines are least-squares fits."
+#| fig-width: 8
+#| fig-height: 11
+plot_item_scatter(rp2)
+```
+
+```{r}
+#| label: fig-phase2-item-corrs
+#| eval: !expr have_phase2
+#| fig-cap: "Collapsed (item-level) correlation with each model by inference type, original study, Phase 1 and Phase 2 (after Fig. 3B of the original). Error bars are bootstrapped 95% CIs."
+#| fig-width: 7
+#| fig-height: 8
+plot_item_corrs(rp2)
+```
+
+```{r}
+#| label: fig-phase2-subject-tom
+#| eval: !expr have_phase2
+#| fig-cap: "Each participant's correlation with the ToM model for referent (x) and belief (y) inferences, original study, Phase 1 and Phase 2 (after Fig. S1 of the original). The red X marks the mean."
+#| fig-width: 11
+#| fig-height: 4.5
+plot_subject_tom(rp2)
 ```
 
 ## Discussion
 
-::: {.callout-tip icon=false}
-## Guidance
+In Phase 2 of the experiment, I attempted to rescue my attempt to replicate Jara-Ettinger & Rubio-Fernandez (2021) in Phase 1 that had failed. While the original study found that participant beliefs about speaker knowledge were more correlated with a theory-of-mind model compared to a deductive model across 60 participants ($p$<.0001, $d$=0.70, 95% CI [0.15, 0.33]), in my replication in Phase 1, I did not find that participants' beliefs were differently predicted by the theory-of-mind model or the deductive model ($N$=20, $p$=.98, $d$=-0.01, 95% CI [-0.16, 0.16]). In Phase 2, I replicated the finding that participants' beliefs were more correlated with a theory-of-mind model compared to a deductive model ($N$=67, $d$=.34, 95% CI [0.03, 0.21]). As expected, the precision of our effect size increased from Phase 1. However, in comparison to the original finding, we found an effect of similar precision and of approximately half the size.  
 
-Compare Phase 2 with Phase 1 and with the original, using the Key statistics table and the figure
-above. Did the precision improve as you expected? For a rescue, did addressing the plausible
-reasons recover the effect? For a scientific extension, what does the new condition show? End
-with what the two phases together say about the original finding.
-:::
+There are several possible reasons we were both able to recover the effect and why we only found an effect half the size originally reported. In Phase 1, I had chosen a sample size of 20 to find the original effect with 80% power. Since it was possible that the originally reported effect size was inflated, in Phase 2, I chose a sample size of 67 to be able to detect an effect size of half the size. Additionally, I added a new comprehension question, made sure participants moved the marker on their track pads, and added an exclusion criterion to remove participants who may have not understood the task enough to even complete the easier reference task. Together, these changes did help recover a smaller but significant effect size. This rescue suggests that the originally reported effect size may have been inflated. Another possibility, however, is that the reported finding is not robust across participants. In exploratory analyzes, when fitting the model individually to each participant using ELPD, I did not find a significant difference between model fits. Further, similar to phase 1, when I split participant data by which model better fit their data, participants whose belief inferences were better predicted by a deductive model were significantly more correlated with the deductive model as compared to the theory-of-mind model. This finding leaves open the possibility that certain participants are simply choosing to use simpler, flatter deductive reasoning in this task that future work could test more directly. Overall, I was able to replicate the original finding, suggesting that participants do use theory-of-mind to make belief inferences based on the language people choose to use.
 
 # Data and code availability
-
-::: {.callout-tip icon=false}
-## Guidance
-
-Edit the statement below to match what you are actually sharing. Anonymized data and all code
-should be public; if something cannot be shared, say what and why.
-:::
 
 The experiment code, the anonymized data, and the code that produces every number in this
 report are available at https://github.com/psych251/jara-ettinger2021. The experiment itself can be
